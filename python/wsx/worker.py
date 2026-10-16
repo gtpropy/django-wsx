@@ -9,11 +9,13 @@ numbers and replay. Connections are pinned to this worker for their lifetime.
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextlib
 import itertools
 import json
 import logging
 import os
+import socket
 import struct
 from typing import TYPE_CHECKING, Any
 
@@ -64,21 +66,61 @@ class GatewayPubSub:
         return None  # resume is answered by the gateway
 
 
+INBOX_LIMIT = 10_000
+RINGS_KIND = 0x05
+
+
 class WorkerLink:
-    def __init__(self, app: "WSX", socket_path: str, token: str, worker_id: str | None = None) -> None:
+    """One link to a gateway. ``transport="uds"`` sends packed records over the socket;
+    ``transport="ring"`` moves them through shared-memory rings (the socket then only signals
+    liveness) and needs the compiled ``wsx._core`` module."""
+
+    def __init__(
+        self,
+        app: "WSX",
+        socket_path: str,
+        token: str,
+        worker_id: str | None = None,
+        *,
+        transport: str = "uds",
+        ring_bytes: int = 4 * 1024 * 1024,
+    ) -> None:
+        if transport not in ("uds", "ring"):
+            raise ValueError("transport must be 'uds' or 'ring'")
         self.app = app
         self.socket_path = socket_path
         self.token = token
         self.worker_id = worker_id or f"py-{os.getpid()}"
+        self.transport = transport
+        self.ring_bytes = ring_bytes
         self.conns: dict[int, Conn] = {}
         self._pumps: dict[int, asyncio.Task[None]] = {}
         self._writer: asyncio.StreamWriter | None = None
         self._queries: dict[int, asyncio.Future[int]] = {}
         self._query_ids = itertools.count(1)
         self.ready = asyncio.Event()
+        # ring state
+        self._cons: Any = None
+        self._prod: Any = None
+        self._out: collections.deque[tuple[int, int, bytes]] = collections.deque()
+        self._flush_scheduled = False
+        self._space_watched = False
+        self._inbox: collections.deque[link.Record] = collections.deque()
+        self._inbox_event = asyncio.Event()
+        self._paused = False
+        self._loop: asyncio.AbstractEventLoop | None = None
 
     # ------------------------------------------------------------------ io
     def send(self, kind: int, conn: int = 0, payload: bytes = b"") -> None:
+        if self.transport == "ring":
+            if self._prod is None:
+                return
+            self._out.append((kind, conn, payload))
+            if not self._flush_scheduled and not self._space_watched:
+                self._flush_scheduled = True
+                assert self._loop is not None
+                self._loop.call_soon(self._flush)
+            return
         w = self._writer
         if w is None or w.is_closing():
             return
@@ -87,6 +129,80 @@ class WorkerLink:
             w.close()
             return
         w.write(link.encode(kind, conn, payload))
+
+    # -- ring: worker -> gateway
+    def _flush(self) -> None:
+        """Push every queued record with a single commit; wait on the space doorbell if it is full."""
+        self._flush_scheduled = False
+        prod = self._prod
+        if prod is None:
+            return
+        if self._space_watched:
+            prod.disarm()
+        limit = prod.max_payload()
+        while self._out:
+            batch = []
+            for rec in self._out:
+                if len(rec[2]) > limit:
+                    break
+                batch.append(rec)
+                if len(batch) >= 256:
+                    break
+            if not batch:  # the head record can never fit: drop it, never wedge the queue
+                kind, conn, payload = self._out.popleft()
+                log.error("dropping a %d byte record (kind %#x): exceeds ring limit %d", len(payload), kind, limit)
+                continue
+            sent = prod.send_many(batch)
+            for _ in range(sent):
+                self._out.popleft()
+            if sent < len(batch):
+                break  # ring full
+        if self._out:
+            assert self._loop is not None
+            if prod.arm():
+                if not self._space_watched:
+                    self._loop.add_reader(prod.fileno(), self._flush)
+                    self._space_watched = True
+            else:
+                self._flush_scheduled = True
+                self._loop.call_soon(self._flush)  # space appeared while arming
+        elif self._space_watched:
+            assert self._loop is not None
+            self._loop.remove_reader(prod.fileno())
+            self._space_watched = False
+
+    # -- ring: gateway -> worker
+    def _pull(self) -> None:
+        cons = self._cons
+        if cons is None:
+            return
+        while True:
+            if len(self._inbox) >= INBOX_LIMIT:
+                self._paused = True  # backpressure: leave records in the ring until we catch up
+                return
+            rows = cons.drain(256)
+            for kind, flags, conn, payload in rows:
+                self._inbox.append(link.Record(kind, flags, conn, payload))
+            if rows:
+                self._inbox_event.set()
+            if len(rows) < 256 and cons.arm():
+                return  # armed: the event loop will call us when the doorbell rings
+            # more data may be waiting (or arm() found some): go around
+
+    def _on_ring_readable(self) -> None:
+        if self._cons is not None:
+            self._cons.disarm()
+            self._pull()
+
+    async def _inbox_loop(self) -> None:
+        while True:
+            await self._inbox_event.wait()
+            self._inbox_event.clear()
+            while self._inbox:
+                await self._dispatch(self._inbox.popleft())
+            if self._paused:
+                self._paused = False
+                self._pull()
 
     async def query(self, what: int, topic: str) -> int:
         rid = next(self._query_ids)
@@ -100,33 +216,88 @@ class WorkerLink:
 
     async def run(self) -> None:
         """Connect, serve until the link drops, then clean up. Raises on connection failure."""
-        reader, writer = await asyncio.open_unix_connection(self.socket_path)
-        self._writer = writer
+        self._loop = asyncio.get_running_loop()
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.connect(self.socket_path)
+        except OSError:
+            sock.close()
+            raise
         hello = {
             "worker": self.worker_id,
             "token": self.token,
             "auth": "required" if self.app.auth_backends else "none",
+            "transport": self.transport,
+            "ring_bytes": self.ring_bytes,
             "hello": self.app.hello_data(),
         }
-        self.send(Kind.HELLO, 0, json.dumps(hello).encode())
+        sock.sendall(link.encode(Kind.HELLO, 0, json.dumps(hello).encode()))
+        tasks: list[asyncio.Task[None]] = []
+        if self.transport == "ring":
+            await self._attach_rings(sock)
+            tasks.append(asyncio.create_task(self._inbox_loop()))
+        sock.setblocking(False)
+        reader, writer = await asyncio.open_unix_connection(sock=sock)
+        self._writer = writer
         self.ready.set()
-        dec = link.Decoder()
         try:
-            while True:
-                data = await reader.read(65536)
-                if not data:
-                    break
-                for rec in dec.feed(data):
-                    await self._dispatch(rec)
+            if self.transport == "ring":
+                self._loop.add_reader(self._cons.fileno(), self._on_ring_readable)
+                self._pull()
+                while await reader.read(256):  # the socket only signals liveness: EOF = gateway gone
+                    pass
+            else:
+                dec = link.Decoder()
+                while True:
+                    data = await reader.read(65536)
+                    if not data:
+                        break
+                    for rec in dec.feed(data):
+                        await self._dispatch(rec)
         except link.LinkError as e:
             log.error("dropping gateway link: %s", e)
         finally:
+            self._teardown_rings()
+            for t in tasks:
+                t.cancel()
             for conn_id in list(self.conns):
                 await self._drop_conn(conn_id)
             with contextlib.suppress(Exception):
                 writer.close()
             self._writer = None
             self.ready.clear()
+
+    async def _attach_rings(self, sock: socket.socket) -> None:
+        """Receive the ring descriptors (SCM_RIGHTS) and attach: first ring is read, second is written."""
+        from . import _core
+
+        sock.settimeout(10)
+        msg, fds, _flags, _addr = await asyncio.to_thread(socket.recv_fds, sock, 4096, 16)
+        if len(fds) != 10 or len(msg) < link.HDR.size:
+            for fd in fds:
+                os.close(fd)
+            raise link.LinkError("gateway did not send the ring descriptors")
+        length, kind, _fl, _rs, _conn = link.HDR.unpack_from(msg)
+        if kind != RINGS_KIND:
+            for fd in fds:
+                os.close(fd)
+            raise link.LinkError("unexpected first record from gateway")
+        capacity = json.loads(msg[link.HDR.size : link.HDR.size + length])["capacity"]
+        self._cons = _core.attach_consumer(fds[:5], capacity)
+        self._prod = _core.attach_producer(fds[5:], capacity)
+
+    def _teardown_rings(self) -> None:
+        loop = self._loop
+        if loop is not None:
+            if self._cons is not None:
+                with contextlib.suppress(Exception):
+                    loop.remove_reader(self._cons.fileno())
+            if self._prod is not None and self._space_watched:
+                with contextlib.suppress(Exception):
+                    loop.remove_reader(self._prod.fileno())
+        self._space_watched = False
+        self._cons = self._prod = None
+        self._out.clear()
 
     # ------------------------------------------------------------ dispatch
     async def _dispatch(self, rec: link.Record) -> None:
@@ -196,10 +367,18 @@ class WorkerLink:
 
 
 async def run_worker(
-    app: "WSX", socket_path: str, token: str, *, worker_id: str | None = None, retry: float = 0.2, attempts: int = 50
+    app: "WSX",
+    socket_path: str,
+    token: str,
+    *,
+    worker_id: str | None = None,
+    transport: str = "uds",
+    ring_bytes: int = 4 * 1024 * 1024,
+    retry: float = 0.2,
+    attempts: int = 50,
 ) -> None:
     """Serve ``app`` behind the gateway at ``socket_path``; reconnects while the gateway starts up."""
-    wl = WorkerLink(app, socket_path, token, worker_id)
+    wl = WorkerLink(app, socket_path, token, worker_id, transport=transport, ring_bytes=ring_bytes)
     app.pubsub = GatewayPubSub(wl)  # type: ignore[assignment]
     app.worker_link = wl  # type: ignore[attr-defined]
     for attempt in range(attempts):

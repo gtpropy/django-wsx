@@ -2,6 +2,9 @@
 
 import asyncio
 import json
+import mmap
+import os
+import socket
 import struct
 
 import pytest
@@ -159,9 +162,9 @@ class FakeWorker:
         self.writer.close()
 
 
-async def test_hostile_worker_cannot_inject_invalid_json_or_touch_foreign_connections(rust):
+async def test_hostile_worker_cannot_inject_invalid_json_or_touch_foreign_connections(rust_uds):
     app = app_with_users()
-    async with rust(app, worker=False) as srv:
+    async with rust_uds(app, worker=False) as srv:
         w1 = await FakeWorker(srv.sock, srv.token).start()
         await asyncio.sleep(0.1)
         async with connect(srv.url) as c1:
@@ -203,9 +206,9 @@ async def test_hostile_worker_cannot_inject_invalid_json_or_touch_foreign_connec
     ],
     ids=["oversize", "reserved"],
 )
-async def test_malformed_link_records_drop_the_worker_and_close_its_clients(rust, garbage):
+async def test_malformed_link_records_drop_the_worker_and_close_its_clients(rust_uds, garbage):
     app = app_with_users()
-    async with rust(app, worker=False) as srv:
+    async with rust_uds(app, worker=False) as srv:
         w = await FakeWorker(srv.sock, srv.token).start()
         await asyncio.sleep(0.1)
         async with connect(srv.url) as c:
@@ -218,13 +221,13 @@ async def test_malformed_link_records_drop_the_worker_and_close_its_clients(rust
         await w.stop()
 
 
-async def test_gateway_rate_limits_without_waking_the_worker(rust):
+async def test_gateway_rate_limits_without_waking_the_worker(rust_uds):
     app = make_app()
     app.auth_backends = []
     from wsx import Rate
 
     app.conn_rate = Rate("5/min", key="conn")
-    async with rust(app, worker=False) as srv:
+    async with rust_uds(app, worker=False) as srv:
         w = await FakeWorker(srv.sock, srv.token).start()
         await asyncio.sleep(0.1)
         async with connect(srv.url) as c:
@@ -264,3 +267,34 @@ async def test_many_concurrent_clients(rust):
                 assert (await rpc(ws, 99, "sys.ping"))["result"] == "pong"
 
         await asyncio.gather(*(client(i) for i in range(150)))
+
+
+async def test_worker_scribbling_on_the_ring_is_detected_and_dropped(rust_ring):
+    """A hostile worker owns the worker->gateway ring's memory. Garbage must kill the link, not the gateway."""
+    app = app_with_users()
+    async with rust_ring(app, worker=False) as srv:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.connect(srv.sock)
+        hello = {"worker": "evil", "token": srv.token, "auth": "none", "transport": "ring",
+                 "ring_bytes": 65536, "hello": {"v": 2}}
+        sock.sendall(L.encode(Kind.HELLO, 0, json.dumps(hello).encode()))
+        _msg, fds, _f, _a = await asyncio.to_thread(socket.recv_fds, sock, 4096, 16)
+        assert len(fds) == 10
+        shm, data_bell_w = fds[5], fds[7]  # worker->gateway ring: shm and its data-bell write end
+        region = mmap.mmap(shm, 256 + 65536)
+
+        async with connect(srv.url) as c:
+            await c.recv()
+            # forge a record header claiming a ~4 GiB payload, publish it (head = 16), ring the bell
+            struct.pack_into("=IBBHQ", region, 256, 0xFFFFFFF0, Kind.SEND, 0, 0, 1)
+            struct.pack_into("=Q", region, 64, 16)
+            os.write(data_bell_w, b"x")
+            with pytest.raises(ConnectionClosed) as e:
+                await asyncio.wait_for(c.recv(), 5)
+            assert e.value.rcvd.code == 1012
+        # the gateway is still alive and accepts a fresh, honest worker
+        sock.close()
+        srv.start_worker(token=srv.token)
+        await srv._wait_worker()
+        async with connect(srv.url) as c2:
+            assert json.loads(await c2.recv())["event"] == "sys.hello"

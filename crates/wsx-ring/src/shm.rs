@@ -36,7 +36,7 @@ fn round_up_page(n: usize) -> usize {
 #[cfg(target_os = "linux")]
 fn create_fd() -> io::Result<OwnedFd> {
     // SAFETY: the name is a valid NUL-terminated string.
-    let fd = unsafe { libc::memfd_create(c"wsx-ring".as_ptr(), libc::MFD_CLOEXEC) };
+    let fd = unsafe { libc::memfd_create(c"wsx-ring".as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -74,6 +74,37 @@ fn create_fd() -> io::Result<OwnedFd> {
     Ok(owned)
 }
 
+/// Forbid shrinking/growing the region (Linux memfd). A peer holding the fd cannot truncate it
+/// under our mapping. No-op where sealing does not exist.
+#[cfg(target_os = "linux")]
+fn seal(fd: &OwnedFd) -> io::Result<()> {
+    let seals = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+    // SAFETY: valid fd, plain integer argument.
+    if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, seals) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+#[cfg(not(target_os = "linux"))]
+fn seal(_fd: &OwnedFd) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn check_sealed(fd: &OwnedFd) -> io::Result<()> {
+    // SAFETY: valid fd.
+    let seals = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GET_SEALS) };
+    let need = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW;
+    if seals < 0 || seals & need != need {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "shared region is not sealed against resizing"));
+    }
+    Ok(())
+}
+#[cfg(not(target_os = "linux"))]
+fn check_sealed(_fd: &OwnedFd) -> io::Result<()> {
+    Ok(())
+}
+
 impl Shm {
     /// Create a new zero-filled mapping of at least `len` bytes.
     pub fn create(len: usize) -> io::Result<Self> {
@@ -83,12 +114,30 @@ impl Shm {
         if unsafe { libc::ftruncate(fd.as_raw_fd(), len as libc::off_t) } != 0 {
             return Err(io::Error::last_os_error());
         }
+        seal(&fd)?;
         Self::map(fd, len)
     }
 
     /// Map an existing region received from another process.
+    ///
+    /// Refuses regions that are smaller than `len`: touching pages beyond the end of the backing
+    /// file would raise SIGBUS. On Linux the region must also be sealed against shrinking, so the
+    /// peer cannot truncate it after we map it.
     pub fn from_fd(fd: OwnedFd, len: usize) -> io::Result<Self> {
-        Self::map(fd, round_up_page(len))
+        let len = round_up_page(len);
+        // SAFETY: fstat writes into a zeroed stat struct we own.
+        let size = unsafe {
+            let mut st: libc::stat = std::mem::zeroed();
+            if libc::fstat(fd.as_raw_fd(), &mut st) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            st.st_size as usize
+        };
+        if size < len {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "shared region is smaller than expected"));
+        }
+        check_sealed(&fd)?;
+        Self::map(fd, len)
     }
 
     fn map(fd: OwnedFd, len: usize) -> io::Result<Self> {

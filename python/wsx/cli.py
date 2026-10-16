@@ -1,0 +1,176 @@
+"""``wsx run module:app --workers N``: start the gateway and a pool of workers, keep them alive."""
+
+from __future__ import annotations
+
+import argparse
+import importlib
+import os
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+
+def load_app(spec: str) -> Any:
+    """Import ``package.module:attribute`` (attribute defaults to ``app``)."""
+    module, _, attr = spec.partition(":")
+    sys.path.insert(0, os.getcwd())
+    obj = getattr(importlib.import_module(module), attr or "app")
+    return obj() if callable(obj) and not hasattr(obj, "include") else obj
+
+
+def find_gateway(explicit: str | None) -> str:
+    here = Path(__file__).resolve().parent
+    candidates = [
+        explicit,
+        os.environ.get("WSX_GATEWAY"),
+        shutil.which("wsx-gateway"),
+        str(here / "bin" / "wsx-gateway"),
+        str(here.parent.parent / "target" / "release" / "wsx-gateway"),
+        str(here.parent.parent / "target" / "debug" / "wsx-gateway"),
+    ]
+    for c in candidates:
+        if c and os.path.isfile(c) and os.access(c, os.X_OK):
+            return c
+    raise SystemExit("wsx-gateway binary not found. Build it (cargo build --release -p wsx-gateway), "
+                     "put it on PATH, or pass --gateway / WSX_GATEWAY.")
+
+
+def gateway_args(app: Any, listen: str, sock: str, extra: list[str]) -> list[str]:
+    args = [
+        "--listen", listen, "--worker-socket", sock,
+        "--max-frame", str(app.max_frame), "--auth-timeout", str(app.auth_timeout),
+        "--queue", str(app.queue_size),
+        "--conn-rate", app.conn_rate.spec if app.conn_rate else "off",
+    ]
+    if app.origins is not None:
+        args += ["--origins", ",".join(sorted(app.origins))]
+    if app.require_origin:
+        args.append("--require-origin")
+    return args + extra
+
+
+class Supervisor:
+    def __init__(self, ns: argparse.Namespace) -> None:
+        self.ns = ns
+        self.app = load_app(ns.app)
+        self.token = secrets.token_hex(16)
+        self.dir = tempfile.mkdtemp(prefix="wsx", dir="/tmp")  # short: unix socket paths are length-limited
+        self.sock = os.path.join(self.dir, "gateway.sock")
+        self.gateway: subprocess.Popen[bytes] | None = None
+        self.workers: dict[int, subprocess.Popen[bytes]] = {}
+        self.restarts: list[float] = []
+        self.stopping = False
+
+    def env(self) -> dict[str, str]:
+        e = dict(os.environ)
+        e["WSX_LINK_TOKEN"] = self.token  # via the environment, not argv: keeps it out of `ps`
+        return e
+
+    def start_gateway(self) -> None:
+        cmd = [find_gateway(self.ns.gateway), *gateway_args(self.app, f"{self.ns.host}:{self.ns.port}", self.sock, self.ns.gateway_arg or [])]
+        self.gateway = subprocess.Popen(cmd, env=self.env(), stdout=subprocess.PIPE)
+        assert self.gateway.stdout is not None
+        line = self.gateway.stdout.readline().decode().strip()
+        if not line.startswith("wsx-gateway ready"):
+            self.stop()
+            raise SystemExit(f"gateway failed to start: {line or 'no output'}")
+        self.ready_line = line
+
+    def spawn_worker(self, index: int) -> None:
+        cmd = [sys.executable, "-m", "wsx.worker_main", self.ns.app, "--socket", self.sock,
+               "--transport", self.ns.transport, "--id", f"w{index}"]
+        self.workers[index] = subprocess.Popen(cmd, env=self.env(), cwd=os.getcwd())
+
+    def run(self) -> int:
+        n = self.ns.workers or os.cpu_count() or 1
+        self.start_gateway()
+        for i in range(n):
+            self.spawn_worker(i)
+        print(f"{self.ready_line} workers={n} transport={self.ns.transport}", flush=True)
+
+        def handler(_signum: int, _frame: Any) -> None:
+            self.stopping = True
+
+        signal.signal(signal.SIGINT, handler)
+        signal.signal(signal.SIGTERM, handler)
+        code = 0
+        try:
+            while not self.stopping:
+                if self.gateway is not None and self.gateway.poll() is not None:
+                    print("wsx: gateway exited; shutting down", file=sys.stderr, flush=True)
+                    code = 1
+                    break
+                for i, proc in list(self.workers.items()):
+                    if proc.poll() is not None and not self.stopping:
+                        now = time.monotonic()
+                        self.restarts = [t for t in self.restarts if now - t < 10]
+                        if len(self.restarts) >= 5 * n:
+                            print("wsx: workers are crash-looping; shutting down", file=sys.stderr, flush=True)
+                            self.stopping = True
+                            code = 1
+                            break
+                        self.restarts.append(now)
+                        print(f"wsx: worker w{i} exited ({proc.returncode}); restarting", file=sys.stderr, flush=True)
+                        self.spawn_worker(i)
+                time.sleep(0.2)
+        finally:
+            self.stop()
+        return code
+
+    def stop(self) -> None:
+        procs = list(self.workers.values())
+        for p in procs:
+            if p.poll() is None:
+                p.terminate()
+        deadline = time.monotonic() + 5
+        for p in procs:
+            try:
+                p.wait(max(0.0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                p.kill()
+        if self.gateway is not None and self.gateway.poll() is None:
+            self.gateway.terminate()  # the gateway closes clients with 1001 first
+            try:
+                self.gateway.wait(5)
+            except subprocess.TimeoutExpired:
+                self.gateway.kill()
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+
+def run_reference(ns: argparse.Namespace) -> int:
+    """Single-process pure-Python gateway under uvicorn (development, no Rust needed)."""
+    try:
+        import uvicorn
+    except ImportError:
+        raise SystemExit("the reference gateway needs uvicorn: pip install uvicorn") from None
+    app = load_app(ns.app)
+    uvicorn.run(app.asgi, host=ns.host, port=ns.port, log_level="info")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="wsx")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    r = sub.add_parser("run", help="run an app behind the Rust gateway with a pool of workers")
+    r.add_argument("app", help="module:attribute, e.g. chat.ws:app")
+    r.add_argument("--host", default="127.0.0.1")
+    r.add_argument("--port", type=int, default=8000)
+    r.add_argument("--workers", type=int, default=0, help="worker processes (default: CPU count)")
+    r.add_argument("--transport", choices=["ring", "uds"], default="ring")
+    r.add_argument("--gateway", help="path to the wsx-gateway binary")
+    r.add_argument("--gateway-arg", action="append", help="extra gateway flag (repeatable)")
+    r.add_argument("--reference", action="store_true", help="single-process Python gateway (uvicorn), no Rust")
+    ns = p.parse_args(argv)
+    if ns.cmd == "run":
+        return run_reference(ns) if ns.reference else Supervisor(ns).run()
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

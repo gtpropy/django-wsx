@@ -26,6 +26,7 @@ from .errors import (
     InvalidRequest,
     MethodNotFound,
     NotFound,
+    PayloadTooLarge,
     RateLimited,
     ServerError,
     Unauthenticated,
@@ -111,6 +112,7 @@ class WSX:
         conn_rate: Rate | str | None = Rate("100/sec", key="conn"),
         queue_size: int = 1024,
         idempotency_ttl: float = 300.0,
+        max_result: int = 512 * 1024,
     ) -> None:
         self.backend = db
         if db is not None:
@@ -133,6 +135,7 @@ class WSX:
         self.conn_rate = as_rate(conn_rate)
         self.queue_size = queue_size
         self.idempotency_ttl = idempotency_ttl
+        self.max_result = max_result
         self.limiter = RateLimiter()
         self.routes: dict[str, Route] = {}
         self.channels: list[ChannelRule] = []
@@ -416,11 +419,17 @@ class WSX:
             elif isinstance(result, Response):
                 conn.enqueue(enc_result(call.id, result.data, result.meta))
             elif route is not None and not route.envelope:
-                conn.enqueue(Raw(result).encode())
+                conn.enqueue(self._bounded(call, Raw(result).encode()))
             else:
-                conn.enqueue(enc_result(call.id, result))
+                conn.enqueue(self._bounded(call, enc_result(call.id, result)))
         except TypeError:
             raise ServerError() from None
+
+    def _bounded(self, call: Call, frame: bytes) -> bytes:
+        """A result larger than ``max_result`` becomes an error: it could never cross the gateway link."""
+        if len(frame) > self.max_result:
+            return enc_error(call.id, PayloadTooLarge(f"Result exceeds {self.max_result} bytes"), call.trace)
+        return frame
 
     # ------------------------------------------------------------ sys methods
     async def _sys(self, conn: Conn, call: Call) -> Any:

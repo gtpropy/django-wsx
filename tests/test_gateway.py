@@ -101,3 +101,36 @@ async def test_final_auth_error_is_delivered_before_close(serve):
                 last = await rpc(ws, i, "sys.auth", token="wrong")
         assert last is not None and last["error"]["code"] == "unauthenticated"
         assert e.value.rcvd.code == 4401
+
+
+async def test_oversized_result_becomes_an_error_not_a_hang(serve):
+    app = make_app()
+
+    @app.on("big", auth=False)
+    async def big():
+        return "x" * (2 * 1024 * 1024)
+
+    @app.on("ok", auth=False)
+    async def ok():
+        return "fine"
+
+    async with serve(app) as srv, connect(srv.url) as ws:
+        await ws.recv()
+        assert (await rpc(ws, 1, "big"))["error"]["code"] == "payload_too_large"
+        assert (await rpc(ws, 2, "ok"))["result"] == "fine"  # the connection is still healthy
+
+
+async def test_large_but_allowed_payloads_roundtrip(serve):
+    app = make_app(max_frame=1024 * 1024)
+    blob = "y" * 200_000
+
+    @app.on("echo", auth=False)
+    async def echo(text: str):
+        return text
+
+    async with serve(app) as srv, connect(srv.url, max_size=None) as ws:
+        await ws.recv()
+        for i in range(1, 6):
+            await ws.send(json.dumps({"id": i, "method": "echo", "params": {"text": blob}}))
+        got = [json.loads(await asyncio.wait_for(ws.recv(), 5)) for _ in range(5)]
+        assert all(g["result"] == blob for g in got)

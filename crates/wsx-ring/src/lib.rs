@@ -5,12 +5,18 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+#[cfg(feature = "tokio")]
+mod async_bell;
+pub mod fdpass;
 mod doorbell;
 mod ring;
 mod shm;
 
+#[cfg(feature = "tokio")]
+pub use async_bell::AsyncBell;
 pub use doorbell::Doorbell;
 pub use ring::{
-    channel, Batch, Consumer, Corrupt, Frame, Producer, PushError, ALIGN, KIND_PAD, REC_HDR,
+    channel, consumer, producer, Batch, Consumer, Corrupt, Frame, Parts, Producer, PushError, ALIGN, KIND_PAD,
+    REC_HDR,
 };
 pub use shm::Shm;

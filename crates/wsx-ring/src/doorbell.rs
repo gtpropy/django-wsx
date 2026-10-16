@@ -43,6 +43,18 @@ impl Doorbell {
         Ok(Self { r, w })
     }
 
+    /// Rebuild from the two ends of a pipe received from another process.
+    pub fn from_fds(r: OwnedFd, w: OwnedFd) -> io::Result<Self> {
+        set_nonblock_cloexec(r.as_raw_fd())?;
+        set_nonblock_cloexec(w.as_raw_fd())?;
+        Ok(Self { r, w })
+    }
+
+    /// Duplicate both ends.
+    pub fn try_clone_ends(&self) -> io::Result<(OwnedFd, OwnedFd)> {
+        Ok((self.r.try_clone()?, self.w.try_clone()?))
+    }
+
     /// Wake the waiter. A full pipe already means "wake pending", so errors are ignored.
     pub fn ring(&self) {
         let b = 1u8;

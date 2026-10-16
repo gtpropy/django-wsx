@@ -55,8 +55,12 @@ class PythonGateway:
 class RustGateway:
     name = "rust"
 
-    def __init__(self, app, *, extra_args: list[str] | None = None, worker: bool = True, token: str | None = None):
+    def __init__(
+        self, app, *, extra_args: list[str] | None = None, worker: bool = True, token: str | None = None,
+        transport: str = "uds",
+    ):
         self.app = app
+        self.transport = transport
         self.extra = extra_args or []
         self.with_worker = worker
         self.worker_token = token
@@ -92,7 +96,9 @@ class RustGateway:
         return self
 
     def start_worker(self, token: str | None = None):
-        self.worker_task = asyncio.create_task(run_worker(self.app, self.sock, token or self.worker_token or self.token))
+        self.worker_task = asyncio.create_task(
+            run_worker(self.app, self.sock, token or self.worker_token or self.token, transport=self.transport)
+        )
 
     async def _wait_worker(self):
         while not (hasattr(self.app, "worker_link") and self.app.worker_link.ready.is_set()):

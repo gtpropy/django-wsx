@@ -16,11 +16,11 @@ use tokio_tungstenite::{accept_hdr_async_with_config, WebSocketStream};
 use wsx_core::frames;
 use wsx_core::limits::{Bucket, Rate};
 use wsx_core::peek::{peek, Peek};
-use wsx_core::record::{self, kind};
+use wsx_core::record::kind;
 
 use crate::config::Config;
 use crate::link;
-use crate::registry::{ConnCore, Out, Registry, Worker};
+use crate::registry::{ConnCore, Out, Outgoing, Registry, Worker};
 
 pub struct Handle {
     pub ws_addr: SocketAddr,
@@ -136,7 +136,7 @@ async fn run_conn(ws: WebSocketStream<TcpStream>, peer: SocketAddr, info: ReqInf
         "ip": peer.ip().to_string(), "path": info.path, "query": info.query,
         "headers": info.headers.iter().map(|(k, v)| [k, v]).collect::<Vec<_>>(),
     });
-    let connect_rec = record::encode(kind::CONNECT, 0, id, connect.to_string().as_bytes());
+    let connect_rec = Outgoing::new(kind::CONNECT, id, connect.to_string().into_bytes());
     let (mut sink, mut stream) = ws.split();
 
     let close: Option<(u16, String)> = 'conn: {
@@ -207,7 +207,7 @@ async fn run_conn(ws: WebSocketStream<TcpStream>, peer: SocketAddr, info: ReqInf
     reg.remove_conn(id);
     worker.conns.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     let closed = serde_json::json!({ "code": close.as_ref().map_or(1000, |c| c.0) });
-    let _ = worker.tx.try_send(record::encode(kind::CLOSED, 0, id, closed.to_string().as_bytes()));
+    let _ = worker.tx.try_send(Outgoing::new(kind::CLOSED, id, closed.to_string().into_bytes()));
     if let Some((code, reason)) = close {
         let frame = CloseFrame { code: CloseCode::from(code), reason: reason.into() };
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), sink.send(Message::Close(Some(frame)))).await;
@@ -256,7 +256,7 @@ async fn on_text(
         }
         _ => {}
     }
-    let rec = record::encode(kind::FRAME, 0, core.id, data);
+    let rec = Outgoing::new(kind::FRAME, core.id, Bytes::copy_from_slice(data));
     if worker.tx.send(rec).await.is_err() {
         return Flow::Close(1012, "worker_gone");
     }

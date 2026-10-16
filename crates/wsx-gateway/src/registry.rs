@@ -20,10 +20,24 @@ pub enum Out {
     Authed,
 }
 
+/// A record headed to a worker. Encoding is the transport's job (packed bytes or a ring slot).
+#[derive(Debug)]
+pub struct Outgoing {
+    pub kind: u8,
+    pub conn: u64,
+    pub payload: Bytes,
+}
+
+impl Outgoing {
+    pub fn new(kind: u8, conn: u64, payload: impl Into<Bytes>) -> Self {
+        Self { kind, conn, payload: payload.into() }
+    }
+}
+
 /// A worker link as seen by connections.
 pub struct Worker {
     pub id: u64,
-    pub tx: mpsc::Sender<Bytes>,
+    pub tx: mpsc::Sender<Outgoing>,
     pub conns: AtomicUsize,
 }
 
@@ -110,7 +124,7 @@ impl Registry {
     }
 
     // ---- workers ----
-    pub fn add_worker(&self, tx: mpsc::Sender<Bytes>) -> Arc<Worker> {
+    pub fn add_worker(&self, tx: mpsc::Sender<Outgoing>) -> Arc<Worker> {
         let w = Arc::new(Worker { id: self.next_worker.fetch_add(1, Ordering::Relaxed), tx, conns: AtomicUsize::new(0) });
         self.workers.lock().unwrap().push(w.clone());
         w

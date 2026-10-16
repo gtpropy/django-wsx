@@ -1,5 +1,7 @@
+*.abi3.so
 *.egg-info/
 *.pyc
+*.so
 .DS_Store
 .idea/
 .mypy_cache/

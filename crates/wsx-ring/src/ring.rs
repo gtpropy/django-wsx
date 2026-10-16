@@ -45,6 +45,7 @@
 //! [`PushError::Corrupt`] and the ring must be torn down.
 
 use std::io;
+use std::os::fd::OwnedFd;
 use std::ptr;
 use std::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -138,33 +139,115 @@ impl Shared {
     }
 }
 
-/// Create a ring of `capacity` bytes (power of two, at least 1 KiB).
-pub fn channel(capacity: usize) -> io::Result<(Producer, Consumer)> {
-    if !capacity.is_power_of_two() || capacity < 1024 || capacity > (u32::MAX as usize) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "capacity must be a power of two between 1 KiB and 4 GiB",
-        ));
+/// Everything needed to attach to a ring from another process: the shared region and both
+/// doorbell pipes. Send the fds (see [`crate::fdpass`]) and rebuild with [`Parts::from_fds`].
+pub struct Parts {
+    pub capacity: usize,
+    pub shm: OwnedFd,
+    pub data_bell: (OwnedFd, OwnedFd),
+    pub space_bell: (OwnedFd, OwnedFd),
+}
+
+impl Parts {
+    /// Allocate and initialise a new ring.
+    pub fn create(capacity: usize) -> io::Result<Parts> {
+        if !capacity.is_power_of_two() || capacity < 1024 || capacity > (u32::MAX as usize) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "capacity must be a power of two between 1 KiB and 4 GiB",
+            ));
+        }
+        let shm = Shm::create(DATA_OFF + capacity)?;
+        // SAFETY: the mapping is at least DATA_OFF bytes and nobody else has it yet.
+        unsafe {
+            let b = shm.as_ptr();
+            b.add(OFF_MAGIC).cast::<u64>().write(MAGIC);
+            b.add(OFF_VERSION).cast::<u32>().write(VERSION);
+            b.add(OFF_CAP).cast::<u32>().write(capacity as u32);
+        }
+        let fd = shm.fd().try_clone_to_owned()?;
+        let (d, sp) = (Doorbell::new()?, Doorbell::new()?);
+        Ok(Parts { capacity, shm: fd, data_bell: d.try_clone_ends()?, space_bell: sp.try_clone_ends()? })
     }
-    let shm = Shm::create(DATA_OFF + capacity)?;
-    // SAFETY: the mapping is at least DATA_OFF bytes and nobody else has it yet.
-    unsafe {
+
+    /// Duplicate every descriptor (to hand one copy to a peer process).
+    pub fn try_clone(&self) -> io::Result<Parts> {
+        Ok(Parts {
+            capacity: self.capacity,
+            shm: self.shm.try_clone()?,
+            data_bell: (self.data_bell.0.try_clone()?, self.data_bell.1.try_clone()?),
+            space_bell: (self.space_bell.0.try_clone()?, self.space_bell.1.try_clone()?),
+        })
+    }
+
+    /// The five descriptors in wire order: shm, data r/w, space r/w.
+    pub fn into_fds(self) -> [OwnedFd; 5] {
+        [self.shm, self.data_bell.0, self.data_bell.1, self.space_bell.0, self.space_bell.1]
+    }
+
+    /// Adopt raw descriptors (e.g. received by Python's `socket.recv_fds`).
+    ///
+    /// # Safety
+    /// Each fd must be open, owned by the caller, and not used or closed elsewhere afterwards.
+    pub unsafe fn from_raw_fds(fds: [std::os::fd::RawFd; 5], capacity: usize) -> Parts {
+        use std::os::fd::FromRawFd;
+        // SAFETY: forwarded from this function's contract.
+        let owned = fds.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
+        Parts::from_fds(owned, capacity)
+    }
+
+    pub fn from_fds(fds: [OwnedFd; 5], capacity: usize) -> Parts {
+        let [shm, dr, dw, sr, sw] = fds;
+        Parts { capacity, shm, data_bell: (dr, dw), space_bell: (sr, sw) }
+    }
+}
+
+fn attach(parts: Parts) -> io::Result<Arc<Shared>> {
+    let cap = parts.capacity;
+    if !cap.is_power_of_two() || cap < 1024 || cap > (u32::MAX as usize) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad ring capacity"));
+    }
+    let shm = Shm::from_fd(parts.shm, DATA_OFF + cap)?;
+    // SAFETY: from_fd verified the region is at least DATA_OFF + cap bytes.
+    let (magic, version, hdr_cap) = unsafe {
         let b = shm.as_ptr();
-        b.add(OFF_MAGIC).cast::<u64>().write(MAGIC);
-        b.add(OFF_VERSION).cast::<u32>().write(VERSION);
-        b.add(OFF_CAP).cast::<u32>().write(capacity as u32);
+        (
+            b.add(OFF_MAGIC).cast::<u64>().read(),
+            b.add(OFF_VERSION).cast::<u32>().read(),
+            b.add(OFF_CAP).cast::<u32>().read(),
+        )
+    };
+    if magic != MAGIC || version != VERSION || hdr_cap as usize != cap {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "not a wsx ring (bad header)"));
     }
-    let shared = Arc::new(Shared {
+    Ok(Arc::new(Shared {
         shm,
-        cap: capacity,
-        mask: (capacity as u64) - 1,
-        data_bell: Doorbell::new()?,
-        space_bell: Doorbell::new()?,
-    });
-    Ok((
-        Producer { s: shared.clone(), head: 0, cached_tail: 0 },
-        Consumer { s: shared, tail: 0 },
-    ))
+        cap,
+        mask: (cap as u64) - 1,
+        data_bell: Doorbell::from_fds(parts.data_bell.0, parts.data_bell.1)?,
+        space_bell: Doorbell::from_fds(parts.space_bell.0, parts.space_bell.1)?,
+    }))
+}
+
+/// Attach the writing end.
+pub fn producer(parts: Parts) -> io::Result<Producer> {
+    let s = attach(parts)?;
+    let (head, tail) = (s.head().load(Ordering::Acquire), s.tail().load(Ordering::Acquire));
+    Ok(Producer { s, head, cached_tail: tail })
+}
+
+/// Attach the reading end.
+pub fn consumer(parts: Parts) -> io::Result<Consumer> {
+    let s = attach(parts)?;
+    let tail = s.tail().load(Ordering::Acquire);
+    Ok(Consumer { s, tail })
+}
+
+/// Create a ring of `capacity` bytes (power of two, at least 1 KiB) with both ends in this process.
+pub fn channel(capacity: usize) -> io::Result<(Producer, Consumer)> {
+    let parts = Parts::create(capacity)?;
+    let other = parts.try_clone()?;
+    Ok((producer(parts)?, consumer(other)?))
 }
 
 /// Why a push failed.
@@ -250,6 +333,11 @@ impl Producer {
         self.s.space_bell.read_fd()
     }
 
+    /// A duplicate of the "space available" read end that an event loop may own.
+    pub fn space_fd_dup(&self) -> io::Result<OwnedFd> {
+        self.s.space_bell.try_clone_ends().map(|(r, _)| r)
+    }
+
     /// Start a batch. Records pushed through it become visible together on commit/drop.
     pub fn batch(&mut self) -> Batch<'_> {
         let head = self.head;
@@ -262,6 +350,28 @@ impl Producer {
         b.push(kind, conn_id, payload)?;
         b.commit();
         Ok(())
+    }
+
+    /// Prepare to sleep until the consumer frees space (for event-loop integration).
+    ///
+    /// Returns `true` if armed: wait for [`Producer::space_fd`] to become readable, then call
+    /// [`Producer::disarm`]. Returns `false` if space may already be available (or the peer is
+    /// gone): do not sleep, retry the push.
+    pub fn arm(&self) -> bool {
+        let s = &*self.s;
+        s.prod_sleep().store(1, Ordering::SeqCst);
+        fence(Ordering::SeqCst);
+        if s.tail().load(Ordering::Acquire) != self.cached_tail || self.peer_closed() {
+            s.prod_sleep().store(0, Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
+
+    /// Undo [`Producer::arm`] after waking and discard pending wake bytes.
+    pub fn disarm(&self) {
+        self.s.prod_sleep().store(0, Ordering::SeqCst);
+        self.s.space_bell.drain();
     }
 
     /// Wait until the consumer frees space (or `timeout`). Returns true if space may be available.
@@ -392,6 +502,11 @@ impl Consumer {
         self.s.data_bell.read_fd()
     }
 
+    /// A duplicate of the "data available" read end that an event loop may own.
+    pub fn data_fd_dup(&self) -> io::Result<OwnedFd> {
+        self.s.data_bell.try_clone_ends().map(|(r, _)| r)
+    }
+
     /// True if at least one published record is waiting.
     pub fn has_data(&self) -> bool {
         self.s.head().load(Ordering::Acquire) != self.tail
@@ -475,6 +590,28 @@ impl Consumer {
             Some(e) => Err(e),
             None => Ok(n),
         }
+    }
+
+    /// Prepare to sleep until data arrives (for event-loop integration).
+    ///
+    /// Returns `true` if armed: wait for [`Consumer::data_fd`] to become readable, then call
+    /// [`Consumer::disarm`]. Returns `false` if data is already available (or the peer closed):
+    /// do not sleep, drain instead.
+    pub fn arm(&self) -> bool {
+        let s = &*self.s;
+        s.cons_sleep().store(1, Ordering::SeqCst);
+        fence(Ordering::SeqCst);
+        if self.has_data() || self.peer_closed() {
+            s.cons_sleep().store(0, Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
+
+    /// Undo [`Consumer::arm`] after waking and discard pending wake bytes.
+    pub fn disarm(&self) {
+        self.s.cons_sleep().store(0, Ordering::SeqCst);
+        self.s.data_bell.drain();
     }
 
     /// Wait for data. Spins `spin` iterations, then parks on the doorbell.

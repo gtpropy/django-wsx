@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
-members = ["crates/wsx-ring", "crates/wsx-core", "crates/wsx-gateway"]
+members = ["crates/wsx-ring", "crates/wsx-core", "crates/wsx-gateway", "crates/wsx-py"]
+default-members = ["crates/wsx-ring", "crates/wsx-core", "crates/wsx-gateway"]
 
 [workspace.package]
 edition = "2021"
