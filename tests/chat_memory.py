@@ -31,6 +31,10 @@ class Account:
     is_staff: bool = False
     is_authenticated: bool = True
 
+    @property
+    def pk(self) -> int:  # same attribute Django users have
+        return self.id
+
 
 @dataclass
 class Room:

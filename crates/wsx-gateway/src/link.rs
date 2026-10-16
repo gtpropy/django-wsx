@@ -52,8 +52,10 @@ struct Hello<'a> {
     transport: &'a str,
     #[serde(default)]
     ring_bytes: usize,
-    #[serde(borrow)]
-    hello: &'a RawValue,
+    #[serde(default)]
+    role: &'a str,
+    #[serde(borrow, default)]
+    hello: Option<&'a RawValue>,
 }
 
 async fn handle(mut stream: UnixStream, reg: Arc<Registry>, cfg: Arc<Config>) {
@@ -82,7 +84,12 @@ async fn handle(mut stream: UnixStream, reg: Arc<Registry>, cfg: Arc<Config>) {
         eprintln!("wsx-gateway: worker presented a bad link token");
         return;
     }
-    let hello_frame = frames::hello(hello.hello.get().as_bytes());
+    if hello.role == "publisher" {
+        // Not a worker: a short-lived client (Django view, Celery task, cron) that may only publish.
+        return publisher(stream, dec, reg).await;
+    }
+    let Some(hello_obj) = hello.hello else { return };
+    let hello_frame = frames::hello(hello_obj.get().as_bytes());
     let auth_required = hello.auth == "required";
     let use_ring = hello.transport == "ring";
     let ring_bytes = if hello.ring_bytes == 0 { DEFAULT_RING_BYTES } else { hello.ring_bytes };
@@ -147,6 +154,35 @@ async fn handle(mut stream: UnixStream, reg: Arc<Registry>, cfg: Arc<Config>) {
         }
     }
     finish(&reg, &worker, &stop_tx, [writer].iter()).await;
+}
+
+/// Publisher links carry PUBLISH records only; anything else is ignored. No connections, no replies.
+async fn publisher(mut stream: UnixStream, mut dec: Decoder, reg: Arc<Registry>) {
+    loop {
+        loop {
+            match dec.next_record() {
+                Ok(Some(rec)) if rec.kind == kind::PUBLISH => {
+                    if let Some(p) = payload::decode_publish(&rec.payload) {
+                        let ok = !p.topic.is_empty()
+                            && p.topic.len() <= MAX_TOPIC
+                            && !p.event.is_empty()
+                            && p.event.len() <= MAX_EVENT
+                            && frames::is_json_value(&p.data);
+                        if ok {
+                            reg.publish(&p.topic, &p.event, &p.data, p.log, p.exclude);
+                        }
+                    }
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(_) => return,
+            }
+        }
+        match stream.read_buf(dec.buffer()).await {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+    }
 }
 
 async fn finish<'a>(

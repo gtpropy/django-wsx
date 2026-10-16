@@ -59,9 +59,11 @@ class Supervisor:
     def __init__(self, ns: argparse.Namespace) -> None:
         self.ns = ns
         self.app = load_app(ns.app)
-        self.token = secrets.token_hex(16)
-        self.dir = tempfile.mkdtemp(prefix="wsx", dir="/tmp")  # short: unix socket paths are length-limited
-        self.sock = os.path.join(self.dir, "gateway.sock")
+        # An operator-provided token lets other processes (web servers, Celery) publish into this gateway.
+        self.token = os.environ.get("WSX_LINK_TOKEN") or secrets.token_hex(16)
+        socket_path = getattr(ns, "socket", None)
+        self.dir = None if socket_path else tempfile.mkdtemp(prefix="wsx", dir="/tmp")  # short: unix paths are length-limited
+        self.sock = socket_path or os.path.join(self.dir or "", "gateway.sock")
         self.gateway: subprocess.Popen[bytes] | None = None
         self.workers: dict[int, subprocess.Popen[bytes]] = {}
         self.restarts: list[float] = []
@@ -70,6 +72,7 @@ class Supervisor:
     def env(self) -> dict[str, str]:
         e = dict(os.environ)
         e["WSX_LINK_TOKEN"] = self.token  # via the environment, not argv: keeps it out of `ps`
+        e["WSX_GATEWAY_SOCKET"] = self.sock
         return e
 
     def start_gateway(self) -> None:
@@ -140,7 +143,8 @@ class Supervisor:
                 self.gateway.wait(5)
             except subprocess.TimeoutExpired:
                 self.gateway.kill()
-        shutil.rmtree(self.dir, ignore_errors=True)
+        if self.dir:
+            shutil.rmtree(self.dir, ignore_errors=True)
 
 
 def run_reference(ns: argparse.Namespace) -> int:
@@ -165,6 +169,7 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--transport", choices=["ring", "uds"], default="ring")
     r.add_argument("--gateway", help="path to the wsx-gateway binary")
     r.add_argument("--gateway-arg", action="append", help="extra gateway flag (repeatable)")
+    r.add_argument("--socket", help="fixed Unix socket path for the worker link (default: a private temp dir)")
     r.add_argument("--reference", action="store_true", help="single-process Python gateway (uvicorn), no Rust")
     ns = p.parse_args(argv)
     if ns.cmd == "run":

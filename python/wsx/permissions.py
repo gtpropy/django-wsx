@@ -136,11 +136,17 @@ class Owner(Permission):
 
     async def check_object(self, request, ctx, obj):
         field = self.field or getattr(ctx.resource, "owner_field", "owner")
-        owner = getattr(obj, field, None) if not isinstance(obj, dict) else obj.get(field)
-        if owner is None:
-            return False
         pk = user_pk(request.user)
-        return pk is not None and (owner == request.user or user_pk(owner) == pk)
+        if pk is None:
+            return False
+        if isinstance(obj, dict):
+            owner = obj.get(field)
+        else:
+            fk = getattr(obj, f"{field}_id", None)  # ORM models: compare the id, never load the row
+            if fk is not None:
+                return bool(fk == pk)
+            owner = getattr(obj, field, None)
+        return owner is not None and (owner == request.user or user_pk(owner) == pk)
 
 
 anyone = _Anyone()

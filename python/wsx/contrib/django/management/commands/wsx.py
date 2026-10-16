@@ -1,0 +1,29 @@
+"""``python manage.py wsx run``: the gateway plus a pool of workers for this Django project."""
+
+from __future__ import annotations
+
+import argparse
+
+from django.core.management.base import BaseCommand
+
+from wsx.cli import Supervisor
+
+
+class Command(BaseCommand):
+    help = "Run the wsx realtime gateway and worker pool"
+
+    def add_arguments(self, parser: argparse.ArgumentParser) -> None:
+        parser.add_argument("action", choices=["run"])
+        parser.add_argument("--host", default="127.0.0.1")
+        parser.add_argument("--port", type=int, default=8000)
+        parser.add_argument("--workers", type=int, default=0, help="worker processes (default: CPU count)")
+        parser.add_argument("--transport", choices=["ring", "uds"], default="ring")
+        parser.add_argument("--gateway", help="path to the wsx-gateway binary")
+        parser.add_argument("--socket", help="fixed Unix socket path (lets other processes call wsx.publish)")
+
+    def handle(self, *args: object, **o: object) -> None:
+        ns = argparse.Namespace(
+            app="wsx.contrib.django:build", host=o["host"], port=o["port"], workers=o["workers"],
+            transport=o["transport"], gateway=o["gateway"], gateway_arg=None, socket=o["socket"],
+        )
+        raise SystemExit(Supervisor(ns).run())

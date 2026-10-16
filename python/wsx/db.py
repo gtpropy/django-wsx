@@ -48,16 +48,29 @@ class Backend(Protocol):
 
     def is_model(self, tp: Any) -> bool: ...
     def model_fields(self, model: type) -> dict[str, FieldSpec]: ...
-    async def get(self, model: type, pk: Any, scope: Any = None, select: tuple[str, ...] = ()) -> Any: ...
+    async def get(
+        self, model: type, pk: Any, scope: Any = None, select: tuple[str, ...] = (),
+        annotate: dict[str, Any] | None = None,
+    ) -> Any: ...
     async def list(self, model: type, q: Query) -> list[Any]: ...
     async def create(self, model: type, values: dict[str, Any]) -> Any: ...
     async def update(self, obj: Any, values: dict[str, Any]) -> Any: ...
     async def delete(self, obj: Any) -> None: ...
     def atomic(self) -> Any: ...
+    def related_pk(self, obj: Any, field: str) -> Any: ...
     async def after_commit(self, fn: Callable[[], Awaitable[Any]]) -> None: ...
 
 
+def is_model_instance(v: Any) -> bool:
+    """Dataclass (MemoryBackend) or Django model instance, without importing Django."""
+    if isinstance(v, type):
+        return False
+    return dataclasses.is_dataclass(v) or hasattr(type(v), "_meta")
+
+
 def pk_of(obj: Any, pk_name: str = "id") -> Any:
+    if hasattr(type(obj), "_meta"):  # Django: the pk attribute is always `pk`
+        return obj.pk
     return getattr(obj, pk_name, None) if not isinstance(obj, dict) else obj.get(pk_name)
 
 
@@ -67,7 +80,7 @@ def cursor_val(v: Any) -> Any:
         return v.isoformat()
     if isinstance(v, _uuid.UUID):
         return str(v)
-    if dataclasses.is_dataclass(v) and not isinstance(v, type):
+    if is_model_instance(v):
         return pk_of(v)
     return v
 
@@ -183,7 +196,13 @@ class MemoryBackend:
     def _table(self, model: type) -> dict[Any, Any]:
         return self._tables.setdefault(model, {})
 
-    async def get(self, model: type, pk: Any, scope: Any = None, select: tuple[str, ...] = ()) -> Any:
+    def related_pk(self, obj: Any, field: str) -> Any:
+        return cursor_val(get_path(obj, field))
+
+    async def get(
+        self, model: type, pk: Any, scope: Any = None, select: tuple[str, ...] = (),
+        annotate: dict[str, Any] | None = None,
+    ) -> Any:
         obj = self._table(model).get(pk)
         if obj is None or (scope is not None and not scope(obj)):
             return None

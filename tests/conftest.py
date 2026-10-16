@@ -48,3 +48,32 @@ def rust_ring():
     if not rust_available():
         pytest.skip("cargo / gateway binary unavailable")
     return partial(RustGateway, transport="ring")
+
+
+@pytest.fixture(params=["memory", "django"])
+def world(request):
+    from worlds import DjangoWorld, MemoryWorld
+
+    w = MemoryWorld() if request.param == "memory" else DjangoWorld()
+    yield w
+    w.close()
+
+
+@pytest.fixture
+def app(world):
+    return world.make()
+
+
+@pytest.fixture
+def alice(world):
+    return world.alice
+
+
+@pytest.fixture
+def bob(world):
+    return world.bob
+
+
+@pytest.fixture
+def root(world):
+    return world.root

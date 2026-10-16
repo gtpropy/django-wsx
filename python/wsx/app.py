@@ -118,6 +118,11 @@ class WSX:
         if db is not None:
             db_mod.use(db)
         self.auth_backends = list(auth)
+        if origins is None and any(getattr(b, "requires_origin_check", False) for b in self.auth_backends):
+            raise ValueError(
+                "cookie/session authentication needs WSX(origins=[...]): without an Origin allowlist any "
+                "website could open a WebSocket as your logged-in users"
+            )
         self.origins = set(origins) if origins is not None else None
         self.require_origin = require_origin
         self.max_frame = max_frame
@@ -268,6 +273,12 @@ class WSX:
             r = fn(conn)
             if inspect.isawaitable(r):
                 await r
+        for backend in self.auth_backends:  # cookie-style auth that needs no token frame
+            from_scope = getattr(backend, "from_scope", None)
+            if from_scope is not None and not conn.authenticated:
+                found = await from_scope(conn.scope)
+                if found is not None:
+                    conn.set_user(*found)
         if hello:  # a gateway-fronted worker lets the gateway send sys.hello
             await conn.send("sys.hello", self.hello_data())
 

@@ -99,11 +99,9 @@ class OutField:
 
 
 def _leaf(v: Any) -> Any:
-    import dataclasses
+    from .db import is_model_instance
 
-    if dataclasses.is_dataclass(v) and not isinstance(v, type):
-        return cursor_val(v)
-    return v
+    return cursor_val(v) if is_model_instance(v) else v
 
 
 class Resource(Generic[M]):
@@ -132,6 +130,8 @@ class Resource(Generic[M]):
     presence: ClassVar[bool] = False
     channel: ClassVar[str | None] = None
     idempotent: ClassVar[tuple[str, ...] | list[str]] = ()
+    annotate: ClassVar[dict[str, Any]] = {}  # computed columns (Django: aggregates/expressions)
+    prefetch: ClassVar[tuple[str, ...] | list[str]] = ()
     atomic: ClassVar[bool] = True
 
     def __init_subclass__(cls, parent: type | None = None, **kw: Any) -> None:
@@ -259,10 +259,12 @@ class _Compiled:
                 out.append(OutField(parts, "online", src))
             else:
                 root = src.split(".")[0]
-                if root not in self.specs and root != self.pk:
+                if root not in self.specs and root != self.pk and root not in cls.annotate:
                     raise TypeError(f"{cls.__name__}.fields: unknown field {src!r}")
                 out.append(OutField(parts, "attr", src))
         self.out = out
+        rel = {f.path.rsplit(".", 1)[0].replace(".", "__") for f in out if f.kind == "attr" and "." in f.path}
+        self.select = tuple(sorted(rel))
 
     async def project(self, res: Resource[Any], obj: Any) -> dict[str, Any]:
         result: dict[str, Any] = {}
@@ -362,9 +364,11 @@ class _Compiled:
         return pk
 
     async def get_obj(self, res: Resource[Any], pk: Any) -> Any:
-        obj = await self.backend.get(self.cls.model, pk, scope=res.scope(res.user))
+        obj = await self.backend.get(
+            self.cls.model, pk, scope=res.scope(res.user), select=self.select, annotate=self.cls.annotate or None
+        )
         if obj is not None and res.parent_obj is not None:
-            if cursor_val(get_path(obj, self.cls.parent_field)) != cursor_val(res.parent_obj):
+            if self.backend.related_pk(obj, self.cls.parent_field) != cursor_val(res.parent_obj):
                 obj = None
         if obj is None:
             raise NotFound(f"{self.cls.model.__name__} not found")
@@ -396,11 +400,12 @@ class _Compiled:
         kw: dict[str, Any] = {}
         if cls.parent is not None:
             parent = res.parent_obj if res.parent_obj is not None else target
-            if obj is not None and parent is None:
-                parent = get_path(obj, cls.parent_field)
-            if parent is not None:
-                kw[cls.parent_key] = cursor_val(parent)
-                kw["pk"] = cursor_val(parent)
+            parent_pk = cursor_val(parent) if parent is not None else None
+            if obj is not None and parent_pk is None:
+                parent_pk = self.backend.related_pk(obj, cls.parent_field)
+            if parent_pk is not None:
+                kw[cls.parent_key] = parent_pk
+                kw["pk"] = parent_pk
         elif obj is not None:
             kw["pk"] = cursor_val(obj)
         elif target is not None:
@@ -496,7 +501,9 @@ class _Compiled:
         allowed = set(LIST_KEYS) | ({cls.parent_key} if cls.parent else set())
         self.check_keys(data, allowed)
 
-        q = Query(scope=res.scope(res.user))
+        q = Query(
+            scope=res.scope(res.user), select=self.select, prefetch=tuple(cls.prefetch), annotate=dict(cls.annotate)
+        )
         if cls.parent is not None:
             q.filters.append((cls.parent_field, "exact", cursor_val(res.parent_obj)))
         flt = data.get("filter") or {}
@@ -578,6 +585,10 @@ class _Compiled:
         async def do() -> Any:
             obj = await self.backend.create(cls.model, values)
             await self.hook(res, "created", obj)
+            if cls.annotate or self.select:  # re-read so annotations and related rows are populated
+                obj = await self.backend.get(
+                    cls.model, cursor_val(obj), select=self.select, annotate=cls.annotate or None
+                ) or obj
             await self.publish(res, "created", obj, await self.project(res, obj))
             return obj
 
@@ -608,6 +619,7 @@ class _Compiled:
         obj = await self.get_obj(res, pk)
         await self.finish_perms(res, perm, obj)
         snapshot = await self.project(res, obj)
+        deleted_pk = cursor_val(obj)  # read before deletion: ORMs clear the pk afterwards
 
         async def do() -> None:
             await self.hook(res, "deleting", obj)
@@ -616,7 +628,7 @@ class _Compiled:
             await self.publish(res, "deleted", obj, snapshot)
 
         await self._atomic(do)
-        return {"deleted": cursor_val(obj)}
+        return {"deleted": deleted_pk}
 
     async def _atomic(self, fn: Callable[[], Any]) -> Any:
         if not self.cls.atomic:
