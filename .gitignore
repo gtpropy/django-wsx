@@ -1,0 +1,13 @@
+*.egg-info/
+*.pyc
+.DS_Store
+.idea/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.venv*/
+.venv/
+__pycache__/
+build/
+dist/
+target/

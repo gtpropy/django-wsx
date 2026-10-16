@@ -1,0 +1,10 @@
+[package]
+name = "wsx-ring"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Shared-memory SPSC ring buffer used for gateway <-> worker IPC in wsx"
+
+[dependencies]
+libc = "0.2"
