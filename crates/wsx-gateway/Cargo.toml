@@ -1,0 +1,25 @@
+[package]
+name = "wsx-gateway"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "wsx WebSocket gateway: owns client sockets, fans out events, forwards calls to workers"
+
+[lib]
+name = "wsx_gateway"
+path = "src/lib.rs"
+
+[[bin]]
+name = "wsx-gateway"
+path = "src/main.rs"
+
+[dependencies]
+wsx-core = { path = "../wsx-core" }
+bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+subtle = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util", "signal"] }
+tokio-tungstenite = "0.28"

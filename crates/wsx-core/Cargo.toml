@@ -1,0 +1,12 @@
+[package]
+name = "wsx-core"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Protocol, link records, topic registry and limits shared by the wsx gateway"
+
+[dependencies]
+bytes = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }

@@ -270,7 +270,7 @@ class _Compiled:
             if f.kind == "attr":
                 v = _leaf(get_path(obj, f.path))
             elif f.kind == "online":
-                v = self.app.pubsub.count(res.channel_for(obj))
+                v = await self.app.pubsub.count(res.channel_for(obj))
             else:
                 assert f.fn is not None
                 v = f.fn(res, obj)
@@ -629,7 +629,7 @@ class _Compiled:
         await self.finish_perms(res, perm)
         topic = self.topic(res, None)
         await res.conn.subscribe(topic)
-        return {"topic": topic, "seq": self.app.pubsub.seq(topic)}
+        return {"topic": topic, "seq": await self.app.pubsub.seq(topic)}
 
     async def std_unwatch(self, res: Resource[Any]) -> dict[str, Any]:
         await self.prepare(res, "list")

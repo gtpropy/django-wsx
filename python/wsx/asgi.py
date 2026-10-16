@@ -42,7 +42,8 @@ def make_asgi(app: Any) -> Callable[..., Any]:
         async def writer() -> None:
             while True:
                 frame = await conn.queue.get()
-                await send({"type": "websocket.send", "text": frame.decode()})
+                if frame:
+                    await send({"type": "websocket.send", "text": frame.decode()})
 
         async def watchdog() -> None:
             if not app.auth_backends:
@@ -76,7 +77,9 @@ def make_asgi(app: Any) -> Callable[..., Any]:
                 t.cancel()
             try:  # flush what is already queued (e.g. the final auth error) before closing
                 while not conn.queue.empty():
-                    await send({"type": "websocket.send", "text": conn.queue.get_nowait().decode()})
+                    frame = conn.queue.get_nowait()
+                    if frame:
+                        await send({"type": "websocket.send", "text": frame.decode()})
             except Exception:
                 pass
             await app.disconnect(conn)

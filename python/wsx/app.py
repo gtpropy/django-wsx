@@ -251,21 +251,22 @@ class WSX:
     def new_conn(self, *, scope: Any = None, ip: str | None = None) -> Conn:
         return Conn(self, scope=scope, ip=ip, queue_size=self.queue_size)
 
-    async def connect(self, conn: Conn) -> None:
+    def hello_data(self) -> dict[str, Any]:
+        return {
+            "v": 2,
+            "auth": "required" if self.auth_backends else "none",
+            "timeout": self.auth_timeout,
+            "codecs": ["json"],
+            "limits": {"frame": self.max_frame, "inflight": self.inflight},
+        }
+
+    async def connect(self, conn: Conn, *, hello: bool = True) -> None:
         for fn in self._on_connect:
             r = fn(conn)
             if inspect.isawaitable(r):
                 await r
-        await conn.send(
-            "sys.hello",
-            {
-                "v": 2,
-                "auth": "required" if self.auth_backends else "none",
-                "timeout": self.auth_timeout,
-                "codecs": ["json"],
-                "limits": {"frame": self.max_frame, "inflight": self.inflight},
-            },
-        )
+        if hello:  # a gateway-fronted worker lets the gateway send sys.hello
+            await conn.send("sys.hello", self.hello_data())
 
     async def disconnect(self, conn: Conn) -> None:
         conn.close()
@@ -355,6 +356,7 @@ class WSX:
                 conn.enqueue(enc_error(call.id, ServerError(), trace))
         finally:
             conn.inflight.pop(key, None)
+            conn.apply_pending_close()
 
     def _check_rate(self, conn: Conn, route: Route) -> None:
         assert route.rate is not None
@@ -452,7 +454,7 @@ class WSX:
                 conn.set_user(*res)
                 return {"authenticated": True}
         if conn.auth_attempts >= self.max_auth_attempts:
-            conn.close(4401, "auth_failed")
+            conn.close_later(4401, "auth_failed")
         raise Unauthenticated("Invalid token")
 
     async def _sys_subscribe(self, conn: Conn, call: Call) -> Any:
@@ -479,7 +481,7 @@ class WSX:
             if not ok:
                 raise Forbidden() if conn.authenticated else Unauthenticated()
             self.pubsub.subscribe(conn, topic)
-            return {"topic": topic, "seq": self.pubsub.seq(topic)}
+            return {"topic": topic, "seq": await self.pubsub.seq(topic)}
         raise Forbidden("Unknown channel")
 
     def _sys_resume(self, conn: Conn, p: dict[str, Any]) -> Any:

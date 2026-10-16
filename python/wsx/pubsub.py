@@ -41,10 +41,10 @@ class PubSub:
         for topic in list(conn.topics):
             self.unsubscribe(conn, topic)
 
-    def count(self, topic: str) -> int:
+    async def count(self, topic: str) -> int:
         return len(self._subs.get(topic, ()))
 
-    def seq(self, topic: str) -> int:
+    async def seq(self, topic: str) -> int:
         return self._seq.get(topic, 0)
 
     async def publish(

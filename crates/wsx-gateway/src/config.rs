@@ -1,0 +1,119 @@
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use wsx_core::limits::Rate;
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub listen: SocketAddr,
+    pub worker_socket: PathBuf,
+    pub link_token: String,
+    pub origins: Option<Vec<String>>,
+    pub require_origin: bool,
+    pub max_frame: usize,
+    pub auth_timeout: Duration,
+    pub conn_rate: Option<Rate>,
+    pub queue: usize,
+    pub replay: usize,
+    pub max_topics: usize,
+    pub write_timeout: Duration,
+    pub idle_timeout: Duration,
+    pub link_queue: usize,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            listen: "127.0.0.1:8000".parse().unwrap(),
+            worker_socket: PathBuf::from("/tmp/wsx-gateway.sock"),
+            link_token: String::new(),
+            origins: None,
+            require_origin: false,
+            max_frame: 64 * 1024,
+            auth_timeout: Duration::from_secs(20),
+            conn_rate: Rate::parse("100/sec"),
+            queue: 1024,
+            replay: 256,
+            max_topics: 10_000,
+            write_timeout: Duration::from_secs(10),
+            idle_timeout: Duration::from_secs(90),
+            link_queue: 4096,
+        }
+    }
+}
+
+pub const USAGE: &str = "\
+wsx-gateway [options]
+  --listen ADDR          client WebSocket address            (127.0.0.1:8000)
+  --worker-socket PATH   Unix socket workers connect to      (/tmp/wsx-gateway.sock)
+  --link-token TOKEN     shared secret workers must present  (or env WSX_LINK_TOKEN, required)
+  --origins A,B          allowed Origin values               (any)
+  --require-origin       reject connections without Origin
+  --max-frame BYTES      max client frame                    (65536)
+  --auth-timeout SECS    close unauthenticated sockets       (20)
+  --conn-rate N/UNIT     per-connection call rate, or 'off'  (100/sec)
+  --queue N              per-connection outbound queue       (1024)
+  --replay N             events kept per topic for resume    (256)
+  --write-timeout SECS   close peers that stop reading       (10)
+  --idle-timeout SECS    close silent peers                  (90)";
+
+impl Config {
+    pub fn from_args<I: IntoIterator<Item = String>>(args: I) -> Result<Config, String> {
+        let mut c = Config::default();
+        c.link_token = std::env::var("WSX_LINK_TOKEN").unwrap_or_default();
+        let mut it = args.into_iter();
+        while let Some(a) = it.next() {
+            let mut val = |name: &str| it.next().ok_or_else(|| format!("{name} needs a value"));
+            match a.as_str() {
+                "--listen" => c.listen = val(&a)?.parse().map_err(|e| format!("--listen: {e}"))?,
+                "--worker-socket" => c.worker_socket = val(&a)?.into(),
+                "--link-token" => c.link_token = val(&a)?,
+                "--origins" => c.origins = Some(val(&a)?.split(',').map(|s| s.trim().to_owned()).collect()),
+                "--require-origin" => c.require_origin = true,
+                "--max-frame" => c.max_frame = val(&a)?.parse().map_err(|e| format!("--max-frame: {e}"))?,
+                "--auth-timeout" => c.auth_timeout = secs(&val(&a)?)?,
+                "--conn-rate" => {
+                    let v = val(&a)?;
+                    c.conn_rate = if v == "off" { None } else { Some(Rate::parse(&v).ok_or("--conn-rate: use N/sec|min|hour|day")?) };
+                }
+                "--queue" => c.queue = val(&a)?.parse().map_err(|e| format!("--queue: {e}"))?,
+                "--replay" => c.replay = val(&a)?.parse().map_err(|e| format!("--replay: {e}"))?,
+                "--write-timeout" => c.write_timeout = secs(&val(&a)?)?,
+                "--idle-timeout" => c.idle_timeout = secs(&val(&a)?)?,
+                "-h" | "--help" => return Err(USAGE.to_owned()),
+                other => return Err(format!("unknown option {other}\n{USAGE}")),
+            }
+        }
+        if c.link_token.len() < 16 {
+            return Err("a link token of at least 16 characters is required (--link-token or WSX_LINK_TOKEN)".into());
+        }
+        if c.max_frame < 64 || c.queue == 0 {
+            return Err("--max-frame must be >= 64 and --queue >= 1".into());
+        }
+        Ok(c)
+    }
+}
+
+fn secs(s: &str) -> Result<Duration, String> {
+    s.parse::<f64>().ok().filter(|v| *v > 0.0).map(Duration::from_secs_f64).ok_or_else(|| format!("bad duration {s:?}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parses_and_validates() {
+        let c = Config::from_args(args(&["--link-token", "0123456789abcdef", "--listen", "127.0.0.1:0", "--origins", "a, b", "--conn-rate", "off"])).unwrap();
+        assert_eq!(c.origins, Some(vec!["a".into(), "b".into()]));
+        assert!(c.conn_rate.is_none());
+        assert!(Config::from_args(args(&["--link-token", "short"])).is_err());
+        assert!(Config::from_args(args(&["--link-token", "0123456789abcdef", "--nope"])).is_err());
+        assert!(Config::from_args(args(&["--link-token", "0123456789abcdef", "--auth-timeout", "0"])).is_err());
+    }
+}

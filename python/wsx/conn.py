@@ -46,6 +46,8 @@ class Conn:
         self.gone = False  # peer disconnected: nothing more can be delivered
         self.close_code = 1000
         self.close_reason = ""
+        self._pending_close: tuple[int, str] | None = None
+        self.on_authenticated: Any = None
         self.inflight: dict[Any, asyncio.Task[Any]] = {}
         self.lanes: dict[str, asyncio.Lock] = {}
 
@@ -53,6 +55,8 @@ class Conn:
         self.user = user
         self.auth = auth
         self.authenticated = True
+        if self.on_authenticated is not None:
+            self.on_authenticated()
 
     def enqueue(self, frame: bytes) -> bool:
         # After close() frames are still accepted so a final error reaches the client;
@@ -70,6 +74,20 @@ class Conn:
         if not self.closed.is_set():
             self.close_code, self.close_reason = code, reason
             self.closed.set()
+            try:
+                self.queue.put_nowait(b"")  # wake writers; an empty frame is never a real frame
+            except asyncio.QueueFull:
+                pass
+
+    def close_later(self, code: int, reason: str = "") -> None:
+        """Close once the current call has sent its reply (so a final error is delivered)."""
+        self._pending_close = (code, reason)
+
+    def apply_pending_close(self) -> None:
+        if self._pending_close is not None:
+            code, reason = self._pending_close
+            self._pending_close = None
+            self.close(code, reason)
 
     # ---- helpers for handlers ----
     async def send(self, event: str, data: Any = None) -> None:

@@ -1,0 +1,290 @@
+//! Client-facing WebSocket server.
+
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use bytes::Bytes;
+use futures_util::{SinkExt, StreamExt};
+use tokio::net::{TcpListener, TcpStream, UnixListener};
+use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
+use tokio_tungstenite::tungstenite::{http, Error as WsError, Message, Utf8Bytes};
+use tokio_tungstenite::{accept_hdr_async_with_config, WebSocketStream};
+use wsx_core::frames;
+use wsx_core::limits::{Bucket, Rate};
+use wsx_core::peek::{peek, Peek};
+use wsx_core::record::{self, kind};
+
+use crate::config::Config;
+use crate::link;
+use crate::registry::{ConnCore, Out, Registry, Worker};
+
+pub struct Handle {
+    pub ws_addr: SocketAddr,
+    pub reg: Arc<Registry>,
+}
+
+/// Bind both listeners and start accepting. Returns once ready.
+pub async fn start(cfg: Config) -> std::io::Result<Handle> {
+    let cfg = Arc::new(cfg);
+    let reg = Registry::new(cfg.replay, cfg.max_topics);
+
+    let _ = std::fs::remove_file(&cfg.worker_socket);
+    let ul = UnixListener::bind(&cfg.worker_socket)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cfg.worker_socket, std::fs::Permissions::from_mode(0o600))?;
+    }
+    tokio::spawn(link::serve(ul, reg.clone(), cfg.clone()));
+
+    let tl = TcpListener::bind(cfg.listen).await?;
+    let ws_addr = tl.local_addr()?;
+    let (r2, c2) = (reg.clone(), cfg.clone());
+    tokio::spawn(async move {
+        loop {
+            match tl.accept().await {
+                Ok((stream, peer)) => {
+                    let _ = stream.set_nodelay(true);
+                    tokio::spawn(conn_task(stream, peer, r2.clone(), c2.clone()));
+                }
+                Err(e) => {
+                    eprintln!("wsx-gateway: accept failed: {e}");
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
+        }
+    });
+    Ok(Handle { ws_addr, reg })
+}
+
+struct ReqInfo {
+    path: String,
+    query: String,
+    headers: Vec<(String, String)>,
+}
+
+fn reject(status: u16, msg: &str) -> ErrorResponse {
+    http::Response::builder().status(status).body(Some(msg.to_owned())).expect("static response")
+}
+
+fn text(b: Bytes) -> Option<Message> {
+    Utf8Bytes::try_from(b).ok().map(Message::Text)
+}
+
+async fn send_timed<S>(sink: &mut S, m: Message, cfg: &Config) -> Result<(), ()>
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    match tokio::time::timeout(cfg.write_timeout, sink.send(m)).await {
+        Ok(Ok(())) => Ok(()),
+        _ => Err(()),
+    }
+}
+
+enum Flow {
+    Continue,
+    Close(u16, &'static str),
+}
+
+async fn conn_task(stream: TcpStream, peer: SocketAddr, reg: Arc<Registry>, cfg: Arc<Config>) {
+    let info: Arc<Mutex<Option<ReqInfo>>> = Arc::new(Mutex::new(None));
+    let (info2, cfg2) = (info.clone(), cfg.clone());
+    let callback = move |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
+        if let Some(allowed) = &cfg2.origins {
+            let origin = req.headers().get("origin").and_then(|v| v.to_str().ok());
+            match origin {
+                Some(o) if allowed.iter().any(|a| a == o) => {}
+                None if !cfg2.require_origin => {}
+                _ => return Err(reject(403, "origin not allowed")),
+            }
+        }
+        *info2.lock().unwrap() = Some(ReqInfo {
+            path: req.uri().path().to_owned(),
+            query: req.uri().query().unwrap_or("").to_owned(),
+            headers: req.headers().iter().map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_owned())).collect(),
+        });
+        Ok(resp)
+    };
+    let ws_cfg = WebSocketConfig::default().max_message_size(Some(cfg.max_frame)).max_frame_size(Some(cfg.max_frame));
+    let ws = match accept_hdr_async_with_config(stream, callback, Some(ws_cfg)).await {
+        Ok(ws) => ws,
+        Err(_) => return,
+    };
+    let Some(info) = info.lock().unwrap().take() else { return };
+    run_conn(ws, peer, info, reg, cfg).await;
+}
+
+async fn close_now(mut ws: WebSocketStream<TcpStream>, code: u16, reason: &str) {
+    let _ = ws.close(Some(CloseFrame { code: CloseCode::from(code), reason: reason.into() })).await;
+}
+
+async fn run_conn(ws: WebSocketStream<TcpStream>, peer: SocketAddr, info: ReqInfo, reg: Arc<Registry>, cfg: Arc<Config>) {
+    let (Some(worker), Some((hello, auth_required))) = (reg.pick_worker(), reg.hello()) else {
+        return close_now(ws, 1013, "no_workers").await;
+    };
+    let id = reg.new_conn_id();
+    let (tx, mut rx) = mpsc::channel::<Out>(cfg.queue);
+    let core = ConnCore::new(id, worker.id, tx);
+    reg.add_conn(core.clone());
+    worker.conns.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+    let connect = serde_json::json!({
+        "ip": peer.ip().to_string(), "path": info.path, "query": info.query,
+        "headers": info.headers.iter().map(|(k, v)| [k, v]).collect::<Vec<_>>(),
+    });
+    let connect_rec = record::encode(kind::CONNECT, 0, id, connect.to_string().as_bytes());
+    let (mut sink, mut stream) = ws.split();
+
+    let close: Option<(u16, String)> = 'conn: {
+        if worker.tx.send(connect_rec).await.is_err() {
+            break 'conn Some((1012, "worker_gone".into()));
+        }
+        if let Some(m) = text(hello) {
+            if send_timed(&mut sink, m, &cfg).await.is_err() {
+                break 'conn None;
+            }
+        }
+        let mut authed = !auth_required;
+        let mut bucket = cfg.conn_rate.map(|r| (r, Bucket::new(r, Instant::now())));
+        let deadline = tokio::time::sleep(cfg.auth_timeout);
+        tokio::pin!(deadline);
+        let mut tick = tokio::time::interval(cfg.idle_timeout / 3);
+        let mut last_seen = Instant::now();
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = core.killed_signal() => {
+                    let code = core.killed();
+                    break Some((code, match code { 1008 => "slow_consumer", 1012 => "worker_gone", 1001 => "going_away", _ => "closed" }.into()));
+                }
+                _ = &mut deadline, if !authed => break Some((4401, "auth_timeout".into())),
+                out = rx.recv() => match out {
+                    None => break None,
+                    Some(Out::Authed) => authed = true,
+                    Some(Out::Close(c, r)) => break Some((c, r)),
+                    Some(Out::Frame(b)) => {
+                        if let Some(m) = text(b) {
+                            if send_timed(&mut sink, m, &cfg).await.is_err() { break None; }
+                        }
+                    }
+                },
+                _ = tick.tick() => {
+                    if last_seen.elapsed() > cfg.idle_timeout { break Some((1001, "idle".into())); }
+                    if send_timed(&mut sink, Message::Ping(Bytes::new()), &cfg).await.is_err() { break None; }
+                }
+                msg = stream.next() => match msg {
+                    None => break None,
+                    Some(Err(WsError::Capacity(_))) => break Some((1009, "frame_too_large".into())),
+                    Some(Err(_)) => break None,
+                    Some(Ok(m)) => {
+                        last_seen = Instant::now();
+                        match m {
+                            Message::Text(t) => {
+                                match on_text(t.as_bytes(), &core, &reg, &worker, &cfg, &mut bucket, authed, auth_required).await {
+                                    Flow::Continue => {}
+                                    Flow::Close(c, r) => break Some((c, r.into())),
+                                }
+                            }
+                            Message::Binary(_) if !authed => break Some((4400, "binary_not_allowed".into())),
+                            Message::Binary(_) => {}
+                            Message::Ping(p) => {
+                                if send_timed(&mut sink, Message::Pong(p), &cfg).await.is_err() { break None; }
+                            }
+                            Message::Close(_) => break None,
+                            _ => {}
+                        }
+                    }
+                },
+            }
+        }
+    };
+
+    reg.remove_conn(id);
+    worker.conns.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    let closed = serde_json::json!({ "code": close.as_ref().map_or(1000, |c| c.0) });
+    let _ = worker.tx.try_send(record::encode(kind::CLOSED, 0, id, closed.to_string().as_bytes()));
+    if let Some((code, reason)) = close {
+        let frame = CloseFrame { code: CloseCode::from(code), reason: reason.into() };
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), sink.send(Message::Close(Some(frame)))).await;
+    }
+    let _ = sink.close().await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn on_text(
+    data: &[u8],
+    core: &Arc<ConnCore>,
+    reg: &Arc<Registry>,
+    worker: &Arc<Worker>,
+    cfg: &Config,
+    bucket: &mut Option<(Rate, Bucket)>,
+    authed: bool,
+    auth_required: bool,
+) -> Flow {
+    if data.len() > cfg.max_frame {
+        return Flow::Close(1009, "frame_too_large");
+    }
+    let pk = peek(data);
+    if let Some((rate, b)) = bucket {
+        let charge = match &pk {
+            Peek::Batch(n) => *n as f64,
+            _ => 1.0,
+        };
+        if let Err(retry) = b.take(*rate, charge, Instant::now()) {
+            match &pk {
+                Peek::Call { id: None, .. } | Peek::Cancel => {} // notifications get no reply
+                Peek::Call { id, .. } => core.push(Out::Frame(frames::error(*id, "rate_limited", 429, "Too many requests", Some(retry.as_secs_f64())))),
+                _ => core.push(Out::Frame(frames::error(None, "rate_limited", 429, "Too many requests", Some(retry.as_secs_f64())))),
+            }
+            return Flow::Continue;
+        }
+    }
+    match pk {
+        Peek::Call { id: Some(id), method: "sys.ping" } => {
+            core.push(Out::Frame(frames::result(id, "\"pong\"")));
+            return Flow::Continue;
+        }
+        Peek::Call { id, method: "sys.resume" } => {
+            let Some(id) = id else { return Flow::Continue };
+            resume(data, id, core, reg, authed || !auth_required);
+            return Flow::Continue;
+        }
+        _ => {}
+    }
+    let rec = record::encode(kind::FRAME, 0, core.id, data);
+    if worker.tx.send(rec).await.is_err() {
+        return Flow::Close(1012, "worker_gone");
+    }
+    Flow::Continue
+}
+
+fn resume(data: &[u8], id: &str, core: &Arc<ConnCore>, reg: &Arc<Registry>, ok: bool) {
+    if !ok {
+        core.push(Out::Frame(frames::error(Some(id), "unauthenticated", 401, "Authentication required", None)));
+        return;
+    }
+    let topics = serde_json::from_slice::<serde_json::Value>(data)
+        .ok()
+        .and_then(|v| v.get("params")?.get("topics")?.as_object().cloned());
+    let Some(topics) = topics else {
+        core.push(Out::Frame(frames::error(Some(id), "validation_failed", 422, "Expected an object of topic -> last seq.", None)));
+        return;
+    };
+    let mut gaps: Vec<&str> = Vec::new();
+    for (topic, after) in &topics {
+        match after.as_u64() {
+            Some(after) if Registry::has_topic(core, topic) => match reg.replay(topic, after) {
+                Some(frames) => frames.into_iter().for_each(|f| core.push(Out::Frame(f))),
+                None => gaps.push(topic),
+            },
+            _ => gaps.push(topic),
+        }
+    }
+    let gaps_json = serde_json::to_string(&gaps).unwrap_or_else(|_| "[]".into());
+    core.push(Out::Frame(frames::result(id, &format!("{{\"gaps\":{gaps_json}}}"))));
+}

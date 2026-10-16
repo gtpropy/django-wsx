@@ -82,7 +82,10 @@ class TestClient:
 
     async def _pump(self) -> None:
         while True:
-            frame = decode(await self.conn.queue.get())
+            raw = await self.conn.queue.get()
+            if not raw:
+                continue
+            frame = decode(raw)
             if not isinstance(frame, dict):
                 self.raw.append(frame)
             elif "event" in frame:

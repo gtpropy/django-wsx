@@ -1,0 +1,325 @@
+//! Connections, topics, fan-out. Sharded locks; no lock is ever held across an await.
+
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, RandomState};
+use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+
+use bytes::Bytes;
+use tokio::sync::{mpsc, Notify};
+use wsx_core::frames;
+use wsx_core::topic::TopicState;
+
+const SHARDS: usize = 64;
+
+/// What the connection task should do next.
+#[derive(Debug)]
+pub enum Out {
+    Frame(Bytes),
+    Close(u16, String),
+    Authed,
+}
+
+/// A worker link as seen by connections.
+pub struct Worker {
+    pub id: u64,
+    pub tx: mpsc::Sender<Bytes>,
+    pub conns: AtomicUsize,
+}
+
+/// Everything other tasks need to reach one client connection.
+pub struct ConnCore {
+    pub id: u64,
+    pub worker: u64,
+    tx: mpsc::Sender<Out>,
+    kill_code: AtomicU16,
+    kill: Notify,
+    topics: Mutex<HashSet<String>>,
+}
+
+impl ConnCore {
+    pub fn new(id: u64, worker: u64, tx: mpsc::Sender<Out>) -> Arc<Self> {
+        Arc::new(Self { id, worker, tx, kill_code: AtomicU16::new(0), kill: Notify::new(), topics: Mutex::new(HashSet::new()) })
+    }
+
+    /// Queue for the client without ever blocking. A full queue means a slow consumer: drop it.
+    pub fn push(&self, out: Out) {
+        match self.tx.try_send(out) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => self.kill(1008),
+            Err(mpsc::error::TrySendError::Closed(_)) => {}
+        }
+    }
+
+    pub fn kill(&self, code: u16) {
+        self.kill_code.store(code, Ordering::Release);
+        self.kill.notify_one();
+    }
+
+    pub fn killed(&self) -> u16 {
+        self.kill_code.load(Ordering::Acquire)
+    }
+
+    pub async fn killed_signal(&self) {
+        self.kill.notified().await
+    }
+}
+
+struct Topic {
+    subs: HashMap<u64, Arc<ConnCore>>,
+    state: TopicState,
+}
+
+pub struct Registry {
+    conns: Vec<RwLock<HashMap<u64, Arc<ConnCore>>>>,
+    topics: Vec<Mutex<HashMap<String, Topic>>>,
+    workers: Mutex<Vec<Arc<Worker>>>,
+    hasher: RandomState,
+    replay: usize,
+    max_topics: usize,
+    next_conn: AtomicU64,
+    next_worker: AtomicU64,
+    hello: RwLock<Option<(Bytes, bool)>>, // (sys.hello frame, auth required)
+}
+
+impl Registry {
+    pub fn new(replay: usize, max_topics: usize) -> Arc<Self> {
+        Arc::new(Self {
+            conns: (0..SHARDS).map(|_| RwLock::new(HashMap::new())).collect(),
+            topics: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
+            workers: Mutex::new(Vec::new()),
+            hasher: RandomState::new(),
+            replay,
+            max_topics: (max_topics / SHARDS).max(1),
+            next_conn: AtomicU64::new(1),
+            next_worker: AtomicU64::new(1),
+            hello: RwLock::new(None),
+        })
+    }
+
+    fn topic_shard(&self, topic: &str) -> &Mutex<HashMap<String, Topic>> {
+        &self.topics[(self.hasher.hash_one(topic) as usize) % SHARDS]
+    }
+
+    fn conn_shard(&self, id: u64) -> &RwLock<HashMap<u64, Arc<ConnCore>>> {
+        &self.conns[(id as usize) % SHARDS]
+    }
+
+    pub fn new_conn_id(&self) -> u64 {
+        self.next_conn.fetch_add(1, Ordering::Relaxed)
+    }
+
+    // ---- workers ----
+    pub fn add_worker(&self, tx: mpsc::Sender<Bytes>) -> Arc<Worker> {
+        let w = Arc::new(Worker { id: self.next_worker.fetch_add(1, Ordering::Relaxed), tx, conns: AtomicUsize::new(0) });
+        self.workers.lock().unwrap().push(w.clone());
+        w
+    }
+
+    pub fn remove_worker(&self, id: u64) {
+        self.workers.lock().unwrap().retain(|w| w.id != id);
+    }
+
+    /// Least-loaded live worker.
+    pub fn pick_worker(&self) -> Option<Arc<Worker>> {
+        self.workers.lock().unwrap().iter().filter(|w| !w.tx.is_closed()).min_by_key(|w| w.conns.load(Ordering::Relaxed)).cloned()
+    }
+
+    pub fn worker_count(&self) -> usize {
+        self.workers.lock().unwrap().len()
+    }
+
+    pub fn set_hello(&self, frame: Bytes, auth_required: bool) {
+        *self.hello.write().unwrap() = Some((frame, auth_required));
+    }
+
+    pub fn hello(&self) -> Option<(Bytes, bool)> {
+        self.hello.read().unwrap().clone()
+    }
+
+    // ---- connections ----
+    pub fn add_conn(&self, core: Arc<ConnCore>) {
+        self.conn_shard(core.id).write().unwrap().insert(core.id, core);
+    }
+
+    pub fn conn(&self, id: u64) -> Option<Arc<ConnCore>> {
+        self.conn_shard(id).read().unwrap().get(&id).cloned()
+    }
+
+    /// Remove a connection and all its subscriptions.
+    pub fn remove_conn(&self, id: u64) {
+        let core = self.conn_shard(id).write().unwrap().remove(&id);
+        if let Some(core) = core {
+            let topics: Vec<String> = core.topics.lock().unwrap().drain().collect();
+            for t in topics {
+                self.unsub_inner(&t, id);
+            }
+        }
+    }
+
+    /// Close every connection pinned to `worker` (its link died).
+    pub fn close_worker_conns(&self, worker: u64, code: u16) {
+        for shard in &self.conns {
+            for c in shard.read().unwrap().values() {
+                if c.worker == worker {
+                    c.kill(code);
+                }
+            }
+        }
+    }
+
+    pub fn close_all(&self, code: u16) {
+        for shard in &self.conns {
+            for c in shard.read().unwrap().values() {
+                c.kill(code);
+            }
+        }
+    }
+
+    pub fn has_topic(core: &ConnCore, topic: &str) -> bool {
+        core.topics.lock().unwrap().contains(topic)
+    }
+
+    pub fn conn_count(&self) -> usize {
+        self.conns.iter().map(|s| s.read().unwrap().len()).sum()
+    }
+
+    // ---- topics ----
+    pub fn subscribe(&self, core: &Arc<ConnCore>, topic: &str) -> u64 {
+        core.topics.lock().unwrap().insert(topic.to_owned());
+        let mut shard = self.topic_shard(topic).lock().unwrap();
+        let t = shard.entry(topic.to_owned()).or_insert_with(|| Topic { subs: HashMap::new(), state: TopicState::new(self.replay) });
+        t.subs.insert(core.id, core.clone());
+        t.state.seq()
+    }
+
+    pub fn unsubscribe(&self, core: &ConnCore, topic: &str) {
+        core.topics.lock().unwrap().remove(topic);
+        self.unsub_inner(topic, core.id);
+    }
+
+    fn unsub_inner(&self, topic: &str, id: u64) {
+        let mut shard = self.topic_shard(topic).lock().unwrap();
+        if let Some(t) = shard.get_mut(topic) {
+            t.subs.remove(&id);
+        }
+    }
+
+    pub fn count(&self, topic: &str) -> u64 {
+        self.topic_shard(topic).lock().unwrap().get(topic).map_or(0, |t| t.subs.len() as u64)
+    }
+
+    pub fn seq(&self, topic: &str) -> u64 {
+        self.topic_shard(topic).lock().unwrap().get(topic).map_or(0, |t| t.state.seq())
+    }
+
+    /// Assign a seq, encode once, fan out the same `Bytes` to every subscriber.
+    /// `data` must already be validated JSON. Returns the seq (0 for ephemeral events).
+    pub fn publish(&self, topic: &str, event: &str, data: &[u8], log: bool, exclude: Option<u64>) -> u64 {
+        let mut shard = self.topic_shard(topic).lock().unwrap();
+        if shard.len() > self.max_topics {
+            // Bound memory: forget some idle topics (no subscribers) to make room.
+            let idle: Vec<String> = shard.iter().filter(|(_, t)| t.subs.is_empty()).map(|(k, _)| k.clone()).take(16).collect();
+            for k in idle {
+                shard.remove(&k);
+            }
+        }
+        let t = shard.entry(topic.to_owned()).or_insert_with(|| Topic { subs: HashMap::new(), state: TopicState::new(self.replay) });
+        let seq = t.state.next(log);
+        let frame = frames::event(topic, event, seq, data);
+        t.state.record(seq, frame.clone());
+        for (id, c) in &t.subs {
+            if Some(*id) != exclude {
+                c.push(Out::Frame(frame.clone()));
+            }
+        }
+        seq
+    }
+
+    /// Frames to re-send for `topic` after `after`, or `None` for a gap.
+    pub fn replay(&self, topic: &str, after: u64) -> Option<Vec<Bytes>> {
+        match self.topic_shard(topic).lock().unwrap().get(topic) {
+            Some(t) => t.state.replay(after),
+            None => Some(Vec::new()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn conn(reg: &Registry, queue: usize) -> (Arc<ConnCore>, mpsc::Receiver<Out>) {
+        let (tx, rx) = mpsc::channel(queue);
+        let c = ConnCore::new(reg.new_conn_id(), 1, tx);
+        reg.add_conn(c.clone());
+        (c, rx)
+    }
+
+    fn frame(o: Out) -> serde_json::Value {
+        match o {
+            Out::Frame(b) => serde_json::from_slice(&b).unwrap(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn fanout_shares_one_encoding_and_sequences() {
+        let reg = Registry::new(8, 100);
+        let (a, mut ra) = conn(&reg, 8);
+        let (b, mut rb) = conn(&reg, 8);
+        reg.subscribe(&a, "t");
+        reg.subscribe(&b, "t");
+        assert_eq!(reg.count("t"), 2);
+        assert_eq!(reg.publish("t", "e", br#"{"n":1}"#, true, None), 1);
+        assert_eq!(reg.publish("t", "e", br#"{"n":2}"#, true, Some(b.id)), 2);
+        assert_eq!(frame(ra.try_recv().unwrap())["seq"], 1);
+        assert_eq!(frame(ra.try_recv().unwrap())["seq"], 2);
+        assert_eq!(frame(rb.try_recv().unwrap())["seq"], 1);
+        assert!(rb.try_recv().is_err()); // excluded from the second
+        assert_eq!(reg.publish("t", "typing", b"{}", false, None), 0); // ephemeral
+        assert_eq!(reg.seq("t"), 2);
+    }
+
+    #[test]
+    fn slow_consumer_is_killed_not_buffered() {
+        let reg = Registry::new(8, 100);
+        let (a, _ra) = conn(&reg, 2);
+        reg.subscribe(&a, "t");
+        for _ in 0..5 {
+            reg.publish("t", "e", b"1", true, None);
+        }
+        assert_eq!(a.killed(), 1008);
+    }
+
+    #[test]
+    fn remove_conn_drops_subscriptions() {
+        let reg = Registry::new(8, 100);
+        let (a, _ra) = conn(&reg, 4);
+        reg.subscribe(&a, "x");
+        reg.subscribe(&a, "y");
+        reg.remove_conn(a.id);
+        assert_eq!((reg.count("x"), reg.count("y"), reg.conn_count()), (0, 0, 0));
+    }
+
+    #[test]
+    fn resume_replays_or_reports_gap() {
+        let reg = Registry::new(2, 100);
+        for _ in 0..4 {
+            reg.publish("t", "e", b"1", true, None);
+        }
+        assert_eq!(reg.replay("t", 2).unwrap().len(), 2);
+        assert!(reg.replay("t", 1).is_none());
+        assert_eq!(reg.replay("never-seen", 5).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn idle_topics_are_bounded() {
+        let reg = Registry::new(1, 4);
+        for i in 0..2000 {
+            reg.publish(&format!("t{i}"), "e", b"1", true, None);
+        }
+        let total: usize = reg.topics.iter().map(|s| s.lock().unwrap().len()).sum();
+        assert!(total < 2000, "topics should be pruned, have {total}");
+    }
+}
