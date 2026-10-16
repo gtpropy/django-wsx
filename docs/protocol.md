@@ -1,0 +1,124 @@
+# wsx protocol v2
+
+Two layers. Both gateways (pure-Python reference, Rust) and every client must follow this document.
+
+1. **Client wire protocol** — JSON over WebSocket text frames (client <-> gateway).
+2. **Link protocol** — binary records (gateway <-> worker), over a Unix socket or a shared-memory ring.
+
+## 1. Client wire protocol
+
+All frames are UTF-8 JSON. Unknown fields are ignored (additive evolution). Binary WebSocket frames are
+rejected before authentication and reserved for later use afterwards.
+
+### Client -> server
+
+| Frame | Shape |
+|---|---|
+| call | `{"id": 7, "method": "messages.create", "params": {...}, "key": "k", "trace": "t"}` |
+| notification | same, without `id`: no reply is ever sent, not even for errors |
+| cancel | `{"cancel": 7}` |
+| batch | `[call, call, ...]` (max 100); replies are individual frames matched by `id` |
+
+* `id`: integer or string of 1..64 characters. Must be unique among the connection's in-flight calls.
+* `method`: 1..128 characters. `sys.*` is reserved.
+* `params`: object (or absent). `key`: idempotency key, <= 128 characters. `trace`: <= 128 characters.
+
+### Server -> client
+
+| Frame | Shape |
+|---|---|
+| result | `{"id": 7, "result": <any>, "meta": {...}?}` |
+| error | `{"id": 7, "error": {"code", "status", "message", "data"?, "retry_after"?}, "trace"?}` |
+| stream chunk | `{"id": 8, "chunk": <one yielded item>}` ... then `{"id": 8, "done": true}` |
+| event | `{"event": "messages.created", "topic": "room:3", "seq": 1042, "data": <any>}` |
+| raw | anything: a handler returned `Raw(...)`; sent exactly as given |
+
+Exactly one of `result` / `error` is present. `result` and `data` are free-form JSON. Parse errors use
+`"id": null`. Ephemeral events carry `seq: 0`; direct (non-topic) events carry `topic: ""`.
+
+### Error codes
+
+`parse_error` 400, `invalid_request` 400, `method_not_found` 404, `unauthenticated` 401, `forbidden` 403,
+`not_found` 404, `conflict` 409, `payload_too_large` 413, `validation_failed` 422
+(`data.fields = {field: [messages]}`), `rate_limited` 429 (`retry_after` seconds), `server_error` 500.
+`message` is for humans and may change; `code` is stable. Unexpected exceptions never leak details.
+
+### System methods
+
+| Method | Params | Result |
+|---|---|---|
+| `sys.hello` (event, sent on connect) | - | `{v: 2, auth: "required"/"none", timeout, codecs, limits: {frame, inflight}}` |
+| `sys.auth` | `{token}` | `{authenticated: true}`; N failed attempts close with 4401 |
+| `sys.ping` | - | `"pong"` |
+| `sys.subscribe` | `{topic}` | `{topic, seq}`; only topics declared with `app.channel(...)` |
+| `sys.unsubscribe` | `{topic}` | `{topic}` |
+| `sys.resume` | `{topics: {topic: last_seq}}` | `{gaps: [topic...]}`; missed events are re-sent first |
+
+Tokens are sent in `sys.auth`, never in the URL.
+
+### Close codes
+
+1000 normal, 1008 slow consumer, 1009 frame too large, 4400 binary before auth, 4401 auth failed/timeout,
+4403 origin not allowed, 4404 unknown route.
+
+### Ordering, limits, idempotency
+
+* Calls run concurrently, except calls with the same method prefix (`messages.*`) on one connection,
+  which are processed in arrival order.
+* Per connection: max frame size, max in-flight calls, a call-rate limit; exceeding them yields
+  `rate_limited` (or close 1009 for oversize frames).
+* A call with `key` to an idempotent method returns the first call's result for the same
+  (user, method, key) within the TTL; concurrent duplicates wait for the first.
+* Events carry per-topic `seq`. The gateway keeps a bounded replay log per topic for `sys.resume`;
+  if the requested seq is no longer buffered the topic is reported in `gaps`.
+
+## 2. Link protocol (gateway <-> worker)
+
+Records are the same on every transport. Header (16 bytes, native endian):
+
+```
+u32 len | u8 kind | u8 flags | u16 reserved (0) | u64 conn_id | payload[len]
+```
+
+On the shared-memory ring records are additionally padded to 16 bytes (see `crates/wsx-ring`). On a
+Unix socket they are packed back to back.
+
+### Gateway -> worker
+
+| kind | name | payload |
+|---|---|---|
+| 0x01 | CONNECT | JSON `{ip, path, query, headers: [[name, value], ...]}` |
+| 0x02 | FRAME | the client's text frame, verbatim UTF-8 |
+| 0x03 | CLOSE | JSON `{code}`: the client went away |
+| 0x04 | COUNT_RES | `u64 req_id, u32 count` |
+| 0x0F | PONG | empty |
+
+### Worker -> gateway
+
+| kind | name | payload |
+|---|---|---|
+| 0x10 | SEND | frame bytes to deliver to `conn_id` |
+| 0x11 | CLOSE | JSON `{code, reason}`: close `conn_id` |
+| 0x12 | SUBSCRIBE | topic (UTF-8) |
+| 0x13 | UNSUBSCRIBE | topic |
+| 0x14 | PUBLISH | `u8 pflags (bit0 = log, bit1 = exclude), u64 exclude_conn, u16 topic_len, topic, u16 event_len, event, data (JSON)`; the gateway assigns `seq` and builds the event frame |
+| 0x15 | AUTHED | empty: `conn_id` finished authenticating (stops the auth timeout) |
+| 0x16 | COUNT_REQ | `u64 req_id, topic`: number of subscribers |
+| 0x1E | HELLO | JSON `{worker: id, token}`: first record on a new link |
+| 0x1F | PING | empty |
+
+### Gateway-owned behavior (never reaches a worker)
+
+Origin check, max frame size, binary-before-auth rejection, auth timeout, per-connection call-rate limit,
+`sys.ping`, `sys.resume`, topic registry and fan-out, sequence numbers and replay logs, slow-consumer
+disconnects, and `sys.hello` generation. Everything else is a `FRAME` handled by the worker's `WSX` app.
+
+### Connection affinity
+
+A connection is pinned to one worker for its lifetime. If that worker dies, the gateway closes its
+connections with 1012 (service restart).
+
+### Trust
+
+Both sides treat everything read from a link as hostile: lengths and kinds are validated, queues are
+bounded, and a violation tears the link down.

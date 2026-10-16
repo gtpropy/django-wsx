@@ -1,37 +1,19 @@
 [build-system]
-requires = [
-    "setuptools>=68",
-    "wheel"
-]
+requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
-
 
 [project]
 name = "django-wsx"
-version = "0.1.0"
-description = "DRF-style WebSockets for Django/Channels (Actions, serializers, permissions, throttles)"
-readme = "README.md"
-requires-python = ">=3.10"
+version = "0.2.0.dev0"
+description = "DRF-style realtime for Python: Resources, live updates, and a Rust gateway. Standalone or Django."
+readme = "README.MD"
+requires-python = ">=3.11"
 license = { file = "LICENSE" }
-
-authors = [
-    { name = "YOUR NAME" }
-]
-
-keywords = [
-    "django",
-    "websocket",
-    "channels",
-    "drf",
-    "realtime",
-    "jwt",
-    "redis"
-]
-
+authors = [{ name = "YOUR NAME" }]
+keywords = ["django", "websocket", "realtime", "drf", "rpc", "pubsub"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Framework :: Django",
-    "Framework :: Django :: 4",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
     "License :: OSI Approved :: MIT License",
@@ -39,68 +21,36 @@ classifiers = [
     "Topic :: Internet :: WWW/HTTP",
     "Topic :: Software Development :: Libraries :: Application Frameworks",
 ]
-
-dependencies = [
-    "Django>=4.2",
-    "channels>=4.0",
-    "asgiref>=3.7",
-]
-
+dependencies = ["msgspec>=0.18"]
 
 [project.optional-dependencies]
-# Recommended for production
-redis = [
-    "channels-redis>=4.2",
-    "django-redis>=5.4",
-]
-
-# Direct redis.asyncio throttles
-direct-redis = [
-    "redis>=5.0",
-]
-
-# Dev / contributor tooling
-dev = [
-    "pytest>=7.0",
-    "pytest-asyncio>=0.23",
-    "ruff>=0.5",
-    "mypy>=1.8",
-    "build>=1.0",
-    "twine>=4.0",
-]
-
+django = ["Django>=4.2"]
+server = ["uvicorn>=0.30"]
+dev = ["pytest>=8", "pytest-asyncio>=0.24", "hypothesis>=6", "ruff>=0.5", "uvicorn>=0.30", "websockets>=12", "Django>=4.2"]
 
 [project.urls]
 Homepage = "https://github.com/YOUR_GITHUB/django-wsx"
-Repository = "https://github.com/YOUR_GITHUB/django-wsx"
-Issues = "https://github.com/YOUR_GITHUB/django-wsx/issues"
-Changelog = "https://github.com/YOUR_GITHUB/django-wsx/blob/main/CHANGELOG.md"
-
 
 [tool.setuptools]
-include-package-data = true
-
+package-dir = { "" = "python" }
 
 [tool.setuptools.packages.find]
+where = ["python"]
 include = ["wsx*"]
 
-
 [tool.setuptools.package-data]
-wsx = [
-    "py.typed"
-]
+wsx = ["py.typed"]
 
-
-# -------------------------
-# Tooling (optional but pro)
-# -------------------------
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+pythonpath = ["python"]
+testpaths = ["tests"]
 
 [tool.ruff]
-line-length = 100
-select = ["E", "F", "W", "I"]
-ignore = ["E501"]
+line-length = 110
+target-version = "py311"
 
-[tool.mypy]
-python_version = "3.10"
-strict = false
-ignore_missing_imports = true
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+ignore = ["E501", "B008", "UP037"]

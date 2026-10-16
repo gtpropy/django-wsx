@@ -1,0 +1,536 @@
+"""The application object: route table, dispatcher, system methods."""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import itertools
+import logging
+import re
+import secrets
+import time
+import uuid
+from collections import OrderedDict
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from typing import Any
+
+from . import db as db_mod
+from . import inject, permissions
+from .authentication import AuthBackend
+from .conn import Conn
+from .errors import (
+    APIError,
+    Forbidden,
+    Invalid,
+    InvalidRequest,
+    MethodNotFound,
+    NotFound,
+    RateLimited,
+    ServerError,
+    Unauthenticated,
+    ValidationFailed,
+)
+from .protocol import (
+    Call,
+    Cancel,
+    Raw,
+    Response,
+    enc_chunk,
+    enc_done,
+    enc_error,
+    enc_result,
+    parse,
+)
+from .pubsub import PubSub
+from .request import Request
+from .route import Route
+from .throttling import Rate, RateLimiter, as_rate
+
+log = logging.getLogger("wsx")
+
+_MISSING: Any = object()
+_notif = itertools.count(1)
+
+
+@dataclass(slots=True)
+class ChannelRule:
+    pattern: str
+    regex: re.Pattern[str]
+    subscribe: Any
+
+    def match(self, topic: str) -> dict[str, str] | None:
+        m = self.regex.match(topic)
+        return m.groupdict() if m else None
+
+
+def _compile_pattern(pattern: str) -> re.Pattern[str]:
+    out, last = [], 0
+    for m in re.finditer(r"\{(\w+)\}", pattern):
+        out.append(re.escape(pattern[last : m.start()]))
+        out.append(f"(?P<{m.group(1)}>[^:]+)")
+        last = m.end()
+    out.append(re.escape(pattern[last:]))
+    return re.compile("^" + "".join(out) + "$")
+
+
+class Group:
+    """``app.group("chat", auth=True, rate="60/min")``; ``@group.on("say")`` -> ``chat.say``."""
+
+    def __init__(self, app: "WSX", prefix: str, **defaults: Any) -> None:
+        self.app, self.prefix, self.defaults = app, prefix, defaults
+
+    def on(self, name: Any = None, **kw: Any) -> Callable[..., Any]:
+        merged = {**self.defaults, **kw}
+
+        def deco(fn: Callable[..., Any]) -> Callable[..., Any]:
+            n = name if isinstance(name, str) else fn.__name__
+            self.app.on(f"{self.prefix}.{n}", **merged)(fn)
+            return fn
+
+        if callable(name):
+            fn, name = name, None
+            return deco(fn)
+        return deco
+
+
+class WSX:
+    def __init__(
+        self,
+        *,
+        db: Any = None,
+        auth: Iterable[AuthBackend] = (),
+        origins: Iterable[str] | None = None,
+        require_origin: bool = False,
+        max_frame: int = 64 * 1024,
+        secret: str | bytes | None = None,
+        inflight: int = 64,
+        auth_timeout: float = 20.0,
+        max_auth_attempts: int = 3,
+        pubsub: PubSub | None = None,
+        conn_rate: Rate | str | None = Rate("100/sec", key="conn"),
+        queue_size: int = 1024,
+        idempotency_ttl: float = 300.0,
+    ) -> None:
+        self.backend = db
+        if db is not None:
+            db_mod.use(db)
+        self.auth_backends = list(auth)
+        self.origins = set(origins) if origins is not None else None
+        self.require_origin = require_origin
+        self.max_frame = max_frame
+        if secret is None:
+            secret = secrets.token_bytes(32)
+            self.ephemeral_secret = True
+        else:
+            self.ephemeral_secret = False
+        self.secret = secret.encode() if isinstance(secret, str) else secret
+        self.cursors = db_mod.CursorSigner(self.secret)
+        self.inflight = inflight
+        self.auth_timeout = auth_timeout
+        self.max_auth_attempts = max_auth_attempts
+        self.pubsub = pubsub or PubSub()
+        self.conn_rate = as_rate(conn_rate)
+        self.queue_size = queue_size
+        self.idempotency_ttl = idempotency_ttl
+        self.limiter = RateLimiter()
+        self.routes: dict[str, Route] = {}
+        self.channels: list[ChannelRule] = []
+        self.resources: dict[str, type] = {}
+        self.resources_by_model: dict[type, type] = {}
+        self._compiled: dict[type, Any] = {}
+        self._plans: dict[Callable[..., Any], inject.Plan] = {}
+        self._idem: OrderedDict[tuple[Any, ...], tuple[float, "asyncio.Future[Any]"]] = OrderedDict()
+        self._on_connect: list[Callable[[Conn], Any]] = []
+        self._on_disconnect: list[Callable[[Conn], Any]] = []
+        self._on_error: list[Callable[[BaseException, Request], Any]] = []
+
+    # ------------------------------------------------------------------ setup
+    def _is_model(self, tp: Any) -> bool:
+        return self.backend is not None and self.backend.is_model(tp)
+
+    def plan_for(self, fn: Callable[..., Any], *, skip_self: bool = False, localns: dict[str, Any] | None = None) -> inject.Plan:
+        plan = self._plans.get(fn)
+        if plan is None:
+            plan = inject.build_plan(fn, localns=localns, skip_self=skip_self, is_model=self._is_model)
+            self._plans[fn] = plan
+        return plan
+
+    def add_route(self, route: Route) -> Route:
+        if route.method in self.routes or route.method.startswith("sys."):
+            raise ValueError(f"duplicate or reserved method {route.method!r}")
+        self.routes[route.method] = route
+        return route
+
+    def include(self, *items: Any) -> "WSX":
+        from .resource import Resource
+        from .views import APIView
+
+        for item in items:
+            if isinstance(item, type) and issubclass(item, Resource):
+                for r in item.build(self):
+                    self.add_route(r)
+            elif isinstance(item, type) and issubclass(item, APIView):
+                for r in item.build(self):
+                    self.add_route(r)
+            elif isinstance(item, Group):
+                continue
+            else:
+                raise TypeError(f"cannot include {item!r}")
+        return self
+
+    def on(
+        self,
+        method: Any = None,
+        *,
+        auth: bool = True,
+        perm: permissions.Permission | None = None,
+        rate: Rate | str | None = None,
+        lane: str | None = None,
+        idempotent: bool = False,
+        envelope: bool = True,
+    ) -> Callable[..., Any]:
+        """Register a plain function as a method. ``@app.on`` or ``@app.on("name", ...)``."""
+
+        def deco(fn: Callable[..., Any]) -> Callable[..., Any]:
+            name = method if isinstance(method, str) else fn.__name__
+            plan_holder: list[inject.Plan] = []
+
+            async def run(request: Request) -> Any:
+                if not plan_holder:
+                    plan_holder.append(self.plan_for(fn))
+                plan = plan_holder[0]
+                ctx = inject.CallContext(request, self)
+                if perm is not None and perm.static:
+                    await permissions.enforce(perm, request, ctx)
+                kwargs = await inject.resolve(plan, ctx)
+                if perm is not None and not perm.static:
+                    await permissions.enforce(perm, request, ctx)
+                return await inject.invoke(plan, kwargs)
+
+            self.add_route(
+                Route(name, run, auth=auth, rate=as_rate(rate), lane=lane or "", idempotent=idempotent,
+                      envelope=envelope, source=fn, doc=inspect.getdoc(fn) or "")
+            )
+            return fn
+
+        if callable(method):
+            fn, method = method, None
+            return deco(fn)
+        return deco
+
+    def group(self, prefix: str, **defaults: Any) -> Group:
+        return Group(self, prefix, **defaults)
+
+    def channel(self, pattern: str, *, subscribe: Any = True) -> None:
+        """Declare a topic clients may join with ``sys.subscribe``.
+
+        ``subscribe``: ``True`` (authenticated users), ``False`` (nobody), a
+        ``Permission``, or ``callable(request, vars) -> bool``.
+        """
+        self.channels.append(ChannelRule(pattern, _compile_pattern(pattern), subscribe))
+
+    def on_connect(self, fn: Callable[[Conn], Any]) -> Callable[[Conn], Any]:
+        self._on_connect.append(fn)
+        return fn
+
+    def on_disconnect(self, fn: Callable[[Conn], Any]) -> Callable[[Conn], Any]:
+        self._on_disconnect.append(fn)
+        return fn
+
+    def on_error(self, fn: Callable[[BaseException, Request], Any]) -> Callable[[BaseException, Request], Any]:
+        """Called for unexpected exceptions (hook for Sentry etc.). Clients never see details."""
+        self._on_error.append(fn)
+        return fn
+
+    # ---------------------------------------------------------------- publish
+    async def publish(self, topic: str, event: str, data: Any) -> int:
+        return await self.pubsub.publish(topic, event, data)
+
+    # -------------------------------------------------------------- lifecycle
+    def new_conn(self, *, scope: Any = None, ip: str | None = None) -> Conn:
+        return Conn(self, scope=scope, ip=ip, queue_size=self.queue_size)
+
+    async def connect(self, conn: Conn) -> None:
+        for fn in self._on_connect:
+            r = fn(conn)
+            if inspect.isawaitable(r):
+                await r
+        await conn.send(
+            "sys.hello",
+            {
+                "v": 2,
+                "auth": "required" if self.auth_backends else "none",
+                "timeout": self.auth_timeout,
+                "codecs": ["json"],
+                "limits": {"frame": self.max_frame, "inflight": self.inflight},
+            },
+        )
+
+    async def disconnect(self, conn: Conn) -> None:
+        conn.close()
+        conn.gone = True
+        for task in list(conn.inflight.values()):
+            task.cancel()
+        self.pubsub.drop(conn)
+        self.limiter.discard(f"c{conn.id}")
+        for fn in self._on_disconnect:
+            try:
+                r = fn(conn)
+                if inspect.isawaitable(r):
+                    await r
+            except Exception:
+                log.exception("on_disconnect hook failed")
+
+    # ---------------------------------------------------------------- receive
+    async def receive(self, conn: Conn, data: bytes | str) -> None:
+        if len(data) > self.max_frame:
+            conn.close(1009, "frame_too_large")
+            return
+        try:
+            frames = parse(data)
+        except APIError as e:
+            conn.enqueue(enc_error(None, e))
+            return
+        for f in frames:
+            if isinstance(f, Cancel):
+                task = conn.inflight.get(f.id)
+                if task is not None:
+                    task.cancel()
+                continue
+            if self.conn_rate is not None:
+                retry = self.limiter.check(f"c{conn.id}", self.conn_rate)
+                if retry is not None:
+                    self._error(conn, f, RateLimited(retry_after=retry))
+                    continue
+            if len(conn.inflight) >= self.inflight:
+                self._error(conn, f, RateLimited("Too many in-flight calls"))
+                continue
+            key: Any = f.id if f.id is not None else ("n", next(_notif))
+            if key in conn.inflight:
+                self._error(conn, f, InvalidRequest("duplicate in-flight id"))
+                continue
+            conn.inflight[key] = asyncio.create_task(self._handle(conn, f, key))
+
+    def _error(self, conn: Conn, call: Call, err: APIError) -> None:
+        if call.id is not None:
+            conn.enqueue(enc_error(call.id, err, call.trace))
+
+    # --------------------------------------------------------------- dispatch
+    async def _handle(self, conn: Conn, call: Call, key: Any) -> None:
+        request = Request(self, conn, call.method, call.params, call.id, call.key, call.trace)
+        try:
+            if call.method.startswith("sys."):
+                result: Any = await self._sys(conn, call)
+                route = None
+            else:
+                route = self.routes.get(call.method)
+                if route is None:
+                    raise MethodNotFound(f"Unknown method '{call.method}'")
+                if route.auth and not conn.authenticated:
+                    raise Unauthenticated()
+                if route.rate is not None:
+                    self._check_rate(conn, route)
+                lane = route.lane or call.method.split(".", 1)[0]
+                async with conn.lanes.setdefault(lane, asyncio.Lock()):
+                    result = await self._run_route(route, request)
+            await self._reply(conn, call, route, result)
+        except asyncio.CancelledError:
+            raise
+        except Invalid as e:
+            self._error(conn, call, ValidationFailed({"non_field_errors": [str(e)]}))
+        except APIError as e:
+            self._error(conn, call, e)
+        except Exception as exc:
+            trace = call.trace or uuid.uuid4().hex[:12]
+            log.exception("unhandled error in %s (trace %s)", call.method, trace)
+            for fn in self._on_error:
+                try:
+                    r = fn(exc, request)
+                    if inspect.isawaitable(r):
+                        await r
+                except Exception:
+                    log.exception("on_error hook failed")
+            if call.id is not None:
+                conn.enqueue(enc_error(call.id, ServerError(), trace))
+        finally:
+            conn.inflight.pop(key, None)
+
+    def _check_rate(self, conn: Conn, route: Route) -> None:
+        assert route.rate is not None
+        who = {
+            "conn": f"c{conn.id}",
+            "global": "*",
+        }.get(route.rate.key)
+        if who is None:
+            pk = permissions.user_pk(conn.user)
+            who = f"u{pk}" if pk is not None else f"c{conn.id}"
+        retry = self.limiter.check(f"{route.method}|{who}", route.rate)
+        if retry is not None:
+            raise RateLimited(retry_after=retry)
+
+    async def _run_route(self, route: Route, request: Request) -> Any:
+        if not (route.idempotent and request.key):
+            return await route.run(request)
+        ik = (permissions.user_pk(request.user), route.method, request.key)
+        now = time.monotonic()
+        hit = self._idem.get(ik)
+        if hit is not None and hit[0] > now:
+            return await asyncio.shield(hit[1])
+        fut: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+        self._idem[ik] = (now + self.idempotency_ttl, fut)
+        while len(self._idem) > 10_000:
+            self._idem.popitem(last=False)
+        try:
+            result = await route.run(request)
+        except BaseException as e:
+            self._idem.pop(ik, None)
+            if not fut.done():
+                fut.set_exception(e if isinstance(e, Exception) else asyncio.CancelledError())
+                fut.exception()  # mark retrieved
+            raise
+        if inspect.isasyncgen(result):
+            self._idem.pop(ik, None)
+        else:
+            fut.set_result(result)
+        return result
+
+    async def _reply(self, conn: Conn, call: Call, route: Route | None, result: Any) -> None:
+        if isinstance(result, Raw):
+            conn.enqueue(result.encode())
+            return
+        if call.id is None:
+            if inspect.isasyncgen(result):
+                await result.aclose()
+            return
+        try:
+            if inspect.isasyncgen(result):
+                try:
+                    async for chunk in result:
+                        conn.enqueue(enc_chunk(call.id, chunk))
+                finally:
+                    await result.aclose()
+                conn.enqueue(enc_done(call.id))
+            elif isinstance(result, Response):
+                conn.enqueue(enc_result(call.id, result.data, result.meta))
+            elif route is not None and not route.envelope:
+                conn.enqueue(Raw(result).encode())
+            else:
+                conn.enqueue(enc_result(call.id, result))
+        except TypeError:
+            raise ServerError() from None
+
+    # ------------------------------------------------------------ sys methods
+    async def _sys(self, conn: Conn, call: Call) -> Any:
+        p = call.params
+        if call.method == "sys.ping":
+            return "pong"
+        if call.method == "sys.auth":
+            return await self._sys_auth(conn, p)
+        if call.method == "sys.unsubscribe":
+            topic = p.get("topic")
+            if not isinstance(topic, str):
+                raise ValidationFailed({"topic": ["This field is required."]})
+            self.pubsub.unsubscribe(conn, topic)
+            return {"topic": topic}
+        if call.method == "sys.subscribe":
+            return await self._sys_subscribe(conn, call)
+        if call.method == "sys.resume":
+            return self._sys_resume(conn, p)
+        raise MethodNotFound(f"Unknown method '{call.method}'")
+
+    async def _sys_auth(self, conn: Conn, p: dict[str, Any]) -> Any:
+        if conn.authenticated:
+            return {"authenticated": True}
+        token = p.get("token")
+        if not isinstance(token, str) or not token or len(token) > 8192:
+            raise ValidationFailed({"token": ["A token string is required."]})
+        conn.auth_attempts += 1
+        for backend in self.auth_backends:
+            res = await backend.authenticate(token, conn.scope)
+            if res is not None:
+                conn.set_user(*res)
+                return {"authenticated": True}
+        if conn.auth_attempts >= self.max_auth_attempts:
+            conn.close(4401, "auth_failed")
+        raise Unauthenticated("Invalid token")
+
+    async def _sys_subscribe(self, conn: Conn, call: Call) -> Any:
+        topic = call.params.get("topic")
+        if not isinstance(topic, str) or not topic or len(topic) > 256:
+            raise ValidationFailed({"topic": ["This field is required."]})
+        for rule in self.channels:
+            vars_ = rule.match(topic)
+            if vars_ is None:
+                continue
+            allowed = rule.subscribe
+            request = Request(self, conn, call.method, dict(vars_), call.id, call.key, call.trace)
+            ctx = inject.CallContext(request, self)
+            ctx.values.update(vars_)
+            if allowed is True:
+                ok = conn.authenticated
+            elif allowed is False:
+                ok = False
+            elif isinstance(allowed, permissions.Permission):
+                ok = await allowed.check(request, ctx)
+            else:
+                r = allowed(request, vars_)
+                ok = await r if inspect.isawaitable(r) else bool(r)
+            if not ok:
+                raise Forbidden() if conn.authenticated else Unauthenticated()
+            self.pubsub.subscribe(conn, topic)
+            return {"topic": topic, "seq": self.pubsub.seq(topic)}
+        raise Forbidden("Unknown channel")
+
+    def _sys_resume(self, conn: Conn, p: dict[str, Any]) -> Any:
+        topics = p.get("topics")
+        if not isinstance(topics, dict):
+            raise ValidationFailed({"topics": ["Expected an object of topic -> last seq."]})
+        gaps: list[str] = []
+        for topic, after in topics.items():
+            if topic not in conn.topics or not isinstance(after, int) or isinstance(after, bool):
+                gaps.append(str(topic))
+                continue
+            frames = self.pubsub.replay(topic, after)
+            if frames is None:
+                gaps.append(topic)
+                continue
+            for fr in frames:
+                conn.enqueue(fr)
+        return {"gaps": gaps}
+
+    # ------------------------------------------------------------ model access
+    async def fetch_model(self, tp: type, name: str, ctx: inject.CallContext) -> Any:
+        data = ctx.request.data
+        key = name
+        if name not in data and "pk" in data and ctx.resource is not None and getattr(ctx.resource, "model", None) is tp:
+            key = "pk"
+        pk = data.get(key, _MISSING)
+        if pk is _MISSING or pk is None:
+            raise ValidationFailed({name: ["This field is required."]})
+        if isinstance(pk, bool) or not isinstance(pk, (int, str)):
+            raise ValidationFailed({name: ["Expected an id."]})
+        scope = None
+        res = self.resources_by_model.get(tp)
+        if res is not None:
+            scope = res.scope_for(self, ctx, ctx.request.user)
+        assert self.backend is not None
+        obj = await self.backend.get(tp, pk, scope=scope)
+        if obj is None:
+            raise NotFound(f"{tp.__name__} not found")
+        return obj
+
+    # ------------------------------------------------------------- integration
+    def test_client(self, user: Any = None, **kw: Any) -> Any:
+        from .testing import TestClient
+
+        return TestClient(self, user=user, **kw)
+
+    @property
+    def asgi(self) -> Callable[..., Any]:
+        from .asgi import make_asgi
+
+        return make_asgi(self)
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        await self.asgi(scope, receive, send)

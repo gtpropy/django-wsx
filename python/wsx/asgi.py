@@ -1,0 +1,101 @@
+"""Reference ASGI gateway (pure Python). Runs under uvicorn/hypercorn; the Rust gateway replaces it at scale."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import Callable
+from typing import Any
+
+log = logging.getLogger("wsx.asgi")
+
+
+def make_asgi(app: Any) -> Callable[..., Any]:
+    async def asgi(scope: dict[str, Any], receive: Callable[..., Any], send: Callable[..., Any]) -> None:
+        kind = scope["type"]
+        if kind == "lifespan":
+            while True:
+                msg = await receive()
+                if msg["type"] == "lifespan.startup":
+                    if app.ephemeral_secret:
+                        log.warning("WSX(secret=...) not set: cursors are only valid in this process")
+                    await send({"type": "lifespan.startup.complete"})
+                elif msg["type"] == "lifespan.shutdown":
+                    await send({"type": "lifespan.shutdown.complete"})
+                    return
+        if kind != "websocket":
+            if kind == "http":
+                await send({"type": "http.response.start", "status": 404, "headers": []})
+                await send({"type": "http.response.body", "body": b""})
+            return
+
+        await receive()  # websocket.connect
+        if not _origin_ok(app, scope):
+            await send({"type": "websocket.close", "code": 4403, "reason": "origin_not_allowed"})
+            return
+        await send({"type": "websocket.accept"})
+
+        client = scope.get("client")
+        conn = app.new_conn(scope=scope, ip=client[0] if client else None)
+        await app.connect(conn)
+
+        async def writer() -> None:
+            while True:
+                frame = await conn.queue.get()
+                await send({"type": "websocket.send", "text": frame.decode()})
+
+        async def watchdog() -> None:
+            if not app.auth_backends:
+                return
+            await asyncio.sleep(app.auth_timeout)
+            if not conn.authenticated:
+                conn.close(4401, "auth_timeout")
+
+        async def reader() -> None:
+            while True:
+                msg = await receive()
+                if msg["type"] == "websocket.disconnect":
+                    conn.close()
+                    return
+                data = msg.get("text")
+                if data is None:
+                    data = msg.get("bytes")
+                    if data is None:
+                        continue
+                    if not conn.authenticated:
+                        conn.close(4400, "binary_not_allowed")
+                        return
+                await app.receive(conn, data)
+
+        tasks = [asyncio.create_task(c()) for c in (writer, reader, watchdog)]
+        closed = asyncio.create_task(conn.closed.wait())
+        try:
+            await asyncio.wait([tasks[0], tasks[1], closed], return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for t in (*tasks, closed):
+                t.cancel()
+            try:  # flush what is already queued (e.g. the final auth error) before closing
+                while not conn.queue.empty():
+                    await send({"type": "websocket.send", "text": conn.queue.get_nowait().decode()})
+            except Exception:
+                pass
+            await app.disconnect(conn)
+            try:
+                await send({"type": "websocket.close", "code": conn.close_code, "reason": conn.close_reason})
+            except Exception:  # peer already gone
+                pass
+
+    return asgi
+
+
+def _origin_ok(app: Any, scope: dict[str, Any]) -> bool:
+    if app.origins is None:
+        return True
+    origin = None
+    for k, v in scope.get("headers", []):
+        if k == b"origin":
+            origin = v.decode("latin-1")
+            break
+    if origin is None:
+        return not app.require_origin
+    return origin in app.origins
