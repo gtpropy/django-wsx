@@ -81,6 +81,7 @@ Reproduce: `cargo +nightly miri test -p wsx-core`;
 * **Cookie authentication** is only as safe as your Origin allowlist. Keep it exact.
 * The pure-Python reference gateway is for development and tests, not for load.
 * `permessage-deflate` is not supported.
-* Free-threaded Python (3.14t): `wsx._core` declares `gil_used = false` and the full suite passes with the GIL
-  disabled, but there is no multi-threaded worker mode, so thread-safety of shared application state (rate
-  limiter, idempotency cache, resource caches) has not been exercised under real thread concurrency.
+* Free-threaded Python (3.14t): `wsx._core` declares `gil_used = false`; the suite passes there (285 passed; the 45
+  SQLAlchemy-backed tests are skipped because greenlet segfaults on that interpreter). Threaded workers each own
+  their app, so application state is not shared; module-level singletons (codecs, current backend, DB executor) are
+  per-thread. User code that shares objects between handlers must still be thread-safe under real parallelism.

@@ -10,6 +10,10 @@ from pathlib import Path
 import pytest
 from websockets.asyncio.client import connect
 
+pytestmark = pytest.mark.skipif(
+    not getattr(sys, "_is_gil_enabled", lambda: True)(), reason="greenlet (SQLAlchemy asyncio) segfaults on free-threaded CPython"
+)
+
 TESTS = Path(__file__).parent
 ROOT = TESTS.parent
 

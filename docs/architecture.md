@@ -53,9 +53,14 @@ The record format is the same on both (docs/protocol.md, section 2).
   run in order per connection; different prefixes run concurrently.
 * **Database (Django)**: blocking ORM calls run on `DB_LANES` single-thread executors. One lane is one thread is one
   connection. A transaction pins a lane for its whole life; events are published only after commit.
-* **Free-threaded Python**: `wsx._core` is built `gil_used = false` and the suite passes on 3.14t with the GIL off.
-  A worker is still a single asyncio thread (parallelism comes from processes); a threaded worker would need the
-  per-app caches made thread-safe first.
+* **Threaded workers** (`wsx run --workers 2 --threads 4`): each worker process hosts T workers as threads, each with
+  its own event loop, app instance and gateway link (so no shared mutable state). On free-threaded Python (3.13t/3.14t)
+  they run Python in parallel and share memory: measured 3.0x on a CPU-bound handler with 4 threads in one process.
+  On a normal build they take turns on the GIL (the worker warns) -- use processes there. Threads need an app
+  *factory* (`module:create_app`, or Django's `wsx.contrib.django:build`) so every thread builds its own app; a
+  module-level app object is refused with an explanation. DB connections multiply: processes x threads x `DB_LANES`.
+  `wsx._core` is built `gil_used = false`. SQLAlchemy's asyncio layer (greenlet) currently segfaults on free-threaded
+  CPython, so use the Django or memory backend there.
 
 ## Several gateways (multi-host)
 

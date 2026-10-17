@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import threading
 from collections.abc import AsyncIterator, Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
@@ -95,15 +96,18 @@ class DbExecutor:
             lane.shutdown(wait=False, cancel_futures=True)
 
 
-_default: DbExecutor | None = None
+_local = threading.local()
 
 
 def default_executor() -> DbExecutor:
-    """Shared by the backend and the auth classes so they draw from the same connection budget."""
-    global _default
-    if _default is None:
+    """This thread's executor (one per worker thread: its queue is bound to that thread's event loop).
+
+    Shared by the backend and the auth classes so they draw from the same connection budget.
+    """
+    ex = getattr(_local, "executor", None)
+    if ex is None:
         from django.conf import settings
 
         lanes = int((getattr(settings, "WSX", None) or {}).get("DB_LANES", 4))
-        _default = DbExecutor(lanes)
-    return _default
+        ex = _local.executor = DbExecutor(lanes)
+    return ex

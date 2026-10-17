@@ -17,6 +17,7 @@ class Command(BaseCommand):
         parser.add_argument("--host", default="127.0.0.1")
         parser.add_argument("--port", type=int, default=8000)
         parser.add_argument("--workers", type=int, default=0, help="worker processes (default: CPU count)")
+        parser.add_argument("--threads", type=int, default=1, help="workers per process as threads (free-threaded Python)")
         parser.add_argument("--transport", choices=["ring", "uds"], default="ring")
         parser.add_argument("--gateway", help="path to the wsx-gateway binary")
         parser.add_argument("--socket", help="fixed Unix socket path (lets other processes call wsx.publish)")
@@ -26,7 +27,7 @@ class Command(BaseCommand):
 
     def handle(self, *args: object, **o: object) -> None:
         ns = argparse.Namespace(
-            app="wsx.contrib.django:build", host=o["host"], port=o["port"], workers=o["workers"],
+            app="wsx.contrib.django:build", host=o["host"], port=o["port"], workers=o["workers"], threads=o["threads"],
             transport=o["transport"], gateway=o["gateway"], gateway_arg=None, socket=o["socket"],
             tls_cert=o["tls_cert"], tls_key=o["tls_key"], tls_min_13=o["tls_min_13"],
         )

@@ -27,8 +27,8 @@ def run_py(code: str, env: dict) -> str:
     return r.stdout.strip()
 
 
-@pytest.fixture
-async def project(tmp_path):
+@pytest.fixture(params=[("--workers", "2"), ("--workers", "1", "--threads", "2")], ids=["2-processes", "2-threads"])
+async def project(request, tmp_path):
     from conftest import rust_available
 
     if not rust_available():
@@ -43,7 +43,7 @@ async def project(tmp_path):
         "from django.contrib.auth import get_user_model as g; call_command('migrate', run_syncdb=True, verbosity=0); "
         "U = g(); print(json.dumps({n: U.objects.create_user(n).pk for n in ('alice','bob')}))", env))
     proc = await asyncio.create_subprocess_exec(
-        sys.executable, "-m", "django", "wsx", "run", "--port", "0", "--workers", "2", "--socket", sock,
+        sys.executable, "-m", "django", "wsx", "run", "--port", "0", *request.param, "--socket", sock,
         "--gateway", str(ROOT / "target" / "debug" / "wsx-gateway"),
         cwd=TESTS, env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
     )

@@ -1,9 +1,14 @@
 """SQLAlchemy-specific behavior: transactions, rollback, events after commit, query counts, injection safety."""
 
+import sys
+
 import pytest
 from sqlalchemy import event, select, text
 
 pytest.importorskip("sqlalchemy")
+pytestmark = pytest.mark.skipif(
+    not getattr(sys, "_is_gil_enabled", lambda: True)(), reason="greenlet (SQLAlchemy asyncio) segfaults on free-threaded CPython"
+)
 pytest.importorskip("aiosqlite")
 
 from sqla_chat import Message, Rooms  # noqa: E402

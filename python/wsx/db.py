@@ -9,6 +9,7 @@ import hashlib
 import hmac
 import itertools
 import math
+import threading
 import typing
 import uuid as _uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -130,18 +131,18 @@ def order_spec(order: list[str], pk_name: str) -> tuple[list[str], list[bool]]:
     return names, desc
 
 
-_current: Backend | None = None
+_local = threading.local()  # each worker thread builds its own app and so has its own backend
 
 
 def use(backend: Backend | None) -> None:
-    global _current
-    _current = backend
+    _local.backend = backend
 
 
 def get_backend() -> Backend:
-    if _current is None:
+    current = getattr(_local, "backend", None)
+    if current is None:
         raise RuntimeError("No database backend configured. Pass db=... to WSX(...).")
-    return _current
+    return current
 
 
 def _k(v: Any) -> tuple[bool, Any]:

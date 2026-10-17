@@ -9,6 +9,9 @@ from gateways import PythonGateway, RustGateway, build_rust  # noqa: E402
 
 _rust_ok: bool | None = None
 
+NO_GIL = not getattr(sys, "_is_gil_enabled", lambda: True)()
+NO_GIL_SQLA = "SQLAlchemy's asyncio layer (greenlet) segfaults on free-threaded CPython 3.14t"
+
 
 def rust_available() -> bool:
     global _rust_ok
@@ -53,6 +56,9 @@ def rust_ring():
 @pytest.fixture(params=["memory", "django", "sqlalchemy"])
 def world(request):
     from worlds import DjangoWorld, MemoryWorld, SqlaWorld
+
+    if request.param == "sqlalchemy" and NO_GIL:
+        pytest.skip(NO_GIL_SQLA)
 
     w = {"memory": MemoryWorld, "django": DjangoWorld, "sqlalchemy": SqlaWorld}[request.param]()
     yield w

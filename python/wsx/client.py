@@ -20,6 +20,7 @@ import asyncio
 import contextlib
 import itertools
 import ssl as _ssl
+import threading
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -29,17 +30,21 @@ from .remote import AttrDict, RemoteError, wrap
 
 __all__ = ["Client", "LiveQuery", "connect", "RemoteError"]
 
-_enc = msgspec.json.Encoder()
-_dec = msgspec.json.Decoder()
+_tls = threading.local()  # msgspec codecs keep internal buffers: one set per thread
+
+
+def _c() -> Any:
+    try:
+        return _tls.c
+    except AttributeError:
+        _tls.c = (msgspec.json.Encoder(), msgspec.json.Decoder(), msgspec.msgpack.Encoder(), msgspec.msgpack.Decoder())
+        return _tls.c
 
 
 def _text(obj: Any) -> str:
     """JSON as a *text* frame: bytes would go out as a binary frame, which the server refuses."""
-    return _enc.encode(obj).decode()
+    return _c()[0].encode(obj).decode()
 
-
-_mp_enc = msgspec.msgpack.Encoder()
-_mp_dec = msgspec.msgpack.Decoder()
 
 
 class EventStream:
@@ -270,10 +275,10 @@ class Client:
 
     # --------------------------------------------------------------------- io
     def _pack(self, obj: Any) -> str | bytes:
-        return _mp_enc.encode(obj) if self.codec == "msgpack" else _text(obj)
+        return _c()[2].encode(obj) if self.codec == "msgpack" else _text(obj)
 
     def _unpack(self, raw: str | bytes) -> Any:
-        return _mp_dec.decode(raw) if self.codec == "msgpack" else _dec.decode(raw)
+        return _c()[3].decode(raw) if self.codec == "msgpack" else _c()[1].decode(raw)
 
     async def _run(self) -> None:
         backoff = 0.2

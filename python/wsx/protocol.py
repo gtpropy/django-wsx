@@ -17,6 +17,7 @@ Server -> client
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass
 from typing import Any
 
@@ -80,16 +81,23 @@ def _enc_hook(obj: Any) -> Any:
     raise TypeError(f"cannot serialise {type(obj).__name__}")
 
 
-_encoder = msgspec.json.Encoder(enc_hook=_enc_hook)
-_decoder = msgspec.json.Decoder()
+_tls = threading.local()  # msgspec codecs keep internal buffers: one pair per thread, never shared
+
+
+def _codecs() -> tuple[msgspec.json.Encoder, msgspec.json.Decoder]:
+    try:
+        return _tls.codecs  # type: ignore[no-any-return]
+    except AttributeError:
+        _tls.codecs = (msgspec.json.Encoder(enc_hook=_enc_hook), msgspec.json.Decoder())
+        return _tls.codecs  # type: ignore[no-any-return]
 
 
 def encode(obj: Any) -> bytes:
-    return _encoder.encode(obj)
+    return _codecs()[0].encode(obj)
 
 
 def decode(data: bytes | str) -> Any:
-    return _decoder.decode(data)
+    return _codecs()[1].decode(data)
 
 
 def _valid_id(v: Any) -> bool:

@@ -100,6 +100,8 @@ class Supervisor:
     def spawn_worker(self, index: int) -> None:
         cmd = [sys.executable, "-m", "wsx.worker_main", self.ns.app, "--socket", self.sock,
                "--transport", self.ns.transport, "--id", f"w{index}"]
+        if getattr(self.ns, "threads", 1) > 1:
+            cmd += ["--threads", str(self.ns.threads)]
         self.workers[index] = subprocess.Popen(cmd, env=self.env(), cwd=os.getcwd())
 
     def run(self) -> int:
@@ -107,7 +109,7 @@ class Supervisor:
         self.start_gateway()
         for i in range(n):
             self.spawn_worker(i)
-        print(f"{self.ready_line} workers={n} transport={self.ns.transport}", flush=True)
+        print(f"{self.ready_line} workers={n} threads={getattr(self.ns, 'threads', 1)} transport={self.ns.transport}", flush=True)
 
         def handler(_signum: int, _frame: Any) -> None:
             self.stopping = True
@@ -178,6 +180,7 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--host", default="127.0.0.1")
     r.add_argument("--port", type=int, default=8000)
     r.add_argument("--workers", type=int, default=0, help="worker processes (default: CPU count)")
+    r.add_argument("--threads", type=int, default=1, help="workers per process, as threads (parallel only on free-threaded Python)")
     r.add_argument("--transport", choices=["ring", "uds"], default="ring")
     r.add_argument("--gateway", help="path to the wsx-gateway binary")
     r.add_argument("--gateway-arg", action="append", help="extra gateway flag (repeatable)")
