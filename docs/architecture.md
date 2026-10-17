@@ -53,7 +53,9 @@ The record format is the same on both (docs/protocol.md, section 2).
   run in order per connection; different prefixes run concurrently.
 * **Database (Django)**: blocking ORM calls run on `DB_LANES` single-thread executors. One lane is one thread is one
   connection. A transaction pins a lane for its whole life; events are published only after commit.
-* **Free-threaded Python**: not yet supported by `wsx._core`; workers are processes, so this is optional headroom.
+* **Free-threaded Python**: `wsx._core` is built `gil_used = false` and the suite passes on 3.14t with the GIL off.
+  A worker is still a single asyncio thread (parallelism comes from processes); a threaded worker would need the
+  per-app caches made thread-safe first.
 
 ## Failure behavior
 

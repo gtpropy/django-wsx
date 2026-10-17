@@ -1,8 +1,8 @@
 //! `wsx._core`: ring link ends for Python workers.
 //!
 //! Every call that touches shared memory runs with the interpreter detached (the GIL released);
-//! Python objects are only built or read at the boundary. The module does not yet declare itself
-//! free-threading safe (that waits on ThreadSanitizer runs).
+//! Python objects are only built or read at the boundary. The module declares itself free-threading
+//! safe (`gil_used = false`); the ring passed ThreadSanitizer.
 
 use pyo3::exceptions::{PyOSError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -171,7 +171,9 @@ fn attach_producer(fds: Vec<i32>, capacity: usize) -> PyResult<RingProducer> {
     Ok(RingProducer { inner })
 }
 
-#[pymodule]
+// Safe without the GIL: every ring end is a single object guarded by PyO3's borrow checking (a second
+// thread using the same end raises instead of racing), and the ring itself passed ThreadSanitizer.
+#[pymodule(gil_used = false)]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<RingConsumer>()?;
     m.add_class::<RingProducer>()?;
