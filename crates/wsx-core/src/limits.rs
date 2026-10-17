@@ -20,7 +20,10 @@ impl Rate {
             "d" | "day" => 86400,
             _ => return None,
         };
-        Some(Rate { capacity: n, per: Duration::from_secs(secs) })
+        Some(Rate {
+            capacity: n,
+            per: Duration::from_secs(secs),
+        })
     }
 }
 
@@ -32,17 +35,23 @@ pub struct Bucket {
 
 impl Bucket {
     pub fn new(rate: Rate, now: Instant) -> Self {
-        Self { tokens: rate.capacity, last: now }
+        Self {
+            tokens: rate.capacity,
+            last: now,
+        }
     }
 
     /// Take `n` tokens. `Err(retry_after)` if the bucket cannot cover them.
     pub fn take(&mut self, rate: Rate, n: f64, now: Instant) -> Result<(), Duration> {
         let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
-        self.tokens = (self.tokens + elapsed * rate.capacity / rate.per.as_secs_f64()).min(rate.capacity);
+        self.tokens =
+            (self.tokens + elapsed * rate.capacity / rate.per.as_secs_f64()).min(rate.capacity);
         self.last = now;
         if self.tokens < n {
             let missing = n - self.tokens;
-            return Err(Duration::from_secs_f64(missing * rate.per.as_secs_f64() / rate.capacity));
+            return Err(Duration::from_secs_f64(
+                missing * rate.per.as_secs_f64() / rate.capacity,
+            ));
         }
         self.tokens -= n;
         Ok(())

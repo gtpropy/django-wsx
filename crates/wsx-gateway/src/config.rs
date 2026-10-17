@@ -71,8 +71,10 @@ wsx-gateway [options]
 
 impl Config {
     pub fn from_args<I: IntoIterator<Item = String>>(args: I) -> Result<Config, String> {
-        let mut c = Config::default();
-        c.link_token = std::env::var("WSX_LINK_TOKEN").unwrap_or_default();
+        let mut c = Config {
+            link_token: std::env::var("WSX_LINK_TOKEN").unwrap_or_default(),
+            ..Config::default()
+        };
         let mut it = args.into_iter();
         while let Some(a) = it.next() {
             let mut val = |name: &str| it.next().ok_or_else(|| format!("{name} needs a value"));
@@ -80,21 +82,35 @@ impl Config {
                 "--listen" => c.listen = val(&a)?.parse().map_err(|e| format!("--listen: {e}"))?,
                 "--worker-socket" => c.worker_socket = val(&a)?.into(),
                 "--link-token" => c.link_token = val(&a)?,
-                "--origins" => c.origins = Some(val(&a)?.split(',').map(|s| s.trim().to_owned()).collect()),
+                "--origins" => {
+                    c.origins = Some(val(&a)?.split(',').map(|s| s.trim().to_owned()).collect())
+                }
                 "--require-origin" => c.require_origin = true,
-                "--max-frame" => c.max_frame = val(&a)?.parse().map_err(|e| format!("--max-frame: {e}"))?,
+                "--max-frame" => {
+                    c.max_frame = val(&a)?.parse().map_err(|e| format!("--max-frame: {e}"))?
+                }
                 "--auth-timeout" => c.auth_timeout = secs(&val(&a)?)?,
                 "--conn-rate" => {
                     let v = val(&a)?;
-                    c.conn_rate = if v == "off" { None } else { Some(Rate::parse(&v).ok_or("--conn-rate: use N/sec|min|hour|day")?) };
+                    c.conn_rate = if v == "off" {
+                        None
+                    } else {
+                        Some(Rate::parse(&v).ok_or("--conn-rate: use N/sec|min|hour|day")?)
+                    };
                 }
                 "--queue" => c.queue = val(&a)?.parse().map_err(|e| format!("--queue: {e}"))?,
                 "--replay" => c.replay = val(&a)?.parse().map_err(|e| format!("--replay: {e}"))?,
                 "--write-timeout" => c.write_timeout = secs(&val(&a)?)?,
                 "--idle-timeout" => c.idle_timeout = secs(&val(&a)?)?,
                 "--handshake-timeout" => c.handshake_timeout = secs(&val(&a)?)?,
-                "--max-conns" => c.max_conns = val(&a)?.parse().map_err(|e| format!("--max-conns: {e}"))?,
-                "--max-conns-per-ip" => c.max_conns_per_ip = val(&a)?.parse().map_err(|e| format!("--max-conns-per-ip: {e}"))?,
+                "--max-conns" => {
+                    c.max_conns = val(&a)?.parse().map_err(|e| format!("--max-conns: {e}"))?
+                }
+                "--max-conns-per-ip" => {
+                    c.max_conns_per_ip = val(&a)?
+                        .parse()
+                        .map_err(|e| format!("--max-conns-per-ip: {e}"))?
+                }
                 "-h" | "--help" => return Err(USAGE.to_owned()),
                 other => return Err(format!("unknown option {other}\n{USAGE}")),
             }
@@ -110,7 +126,11 @@ impl Config {
 }
 
 fn secs(s: &str) -> Result<Duration, String> {
-    s.parse::<f64>().ok().filter(|v| *v > 0.0).map(Duration::from_secs_f64).ok_or_else(|| format!("bad duration {s:?}"))
+    s.parse::<f64>()
+        .ok()
+        .filter(|v| *v > 0.0)
+        .map(Duration::from_secs_f64)
+        .ok_or_else(|| format!("bad duration {s:?}"))
 }
 
 #[cfg(test)]
@@ -123,11 +143,27 @@ mod tests {
 
     #[test]
     fn parses_and_validates() {
-        let c = Config::from_args(args(&["--link-token", "0123456789abcdef", "--listen", "127.0.0.1:0", "--origins", "a, b", "--conn-rate", "off"])).unwrap();
+        let c = Config::from_args(args(&[
+            "--link-token",
+            "0123456789abcdef",
+            "--listen",
+            "127.0.0.1:0",
+            "--origins",
+            "a, b",
+            "--conn-rate",
+            "off",
+        ]))
+        .unwrap();
         assert_eq!(c.origins, Some(vec!["a".into(), "b".into()]));
         assert!(c.conn_rate.is_none());
         assert!(Config::from_args(args(&["--link-token", "short"])).is_err());
         assert!(Config::from_args(args(&["--link-token", "0123456789abcdef", "--nope"])).is_err());
-        assert!(Config::from_args(args(&["--link-token", "0123456789abcdef", "--auth-timeout", "0"])).is_err());
+        assert!(Config::from_args(args(&[
+            "--link-token",
+            "0123456789abcdef",
+            "--auth-timeout",
+            "0"
+        ]))
+        .is_err());
     }
 }

@@ -23,7 +23,11 @@ fn echo_through_a_child_process() {
     let from_child = Parts::create(CAP).unwrap();
     let child_in = to_child.try_clone().unwrap().into_fds();
     let child_out = from_child.try_clone().unwrap().into_fds();
-    let nums: Vec<RawFd> = child_in.iter().chain(child_out.iter()).map(|f| f.as_raw_fd()).collect();
+    let nums: Vec<RawFd> = child_in
+        .iter()
+        .chain(child_out.iter())
+        .map(|f| f.as_raw_fd())
+        .collect();
     for fd in &nums {
         clear_cloexec(*fd);
     }
@@ -62,7 +66,10 @@ fn echo_through_a_child_process() {
         rx.drain(usize::MAX, |f| {
             assert_eq!(f.conn_id, next, "order preserved across processes");
             assert_eq!(f.payload.len(), (next % 200) as usize);
-            assert!(f.payload.iter().all(|b| *b == (next % 251) as u8), "payload intact");
+            assert!(
+                f.payload.iter().all(|b| *b == (next % 251) as u8),
+                "payload intact"
+            );
             next += 1;
         })
         .unwrap();

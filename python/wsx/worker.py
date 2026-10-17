@@ -67,6 +67,7 @@ class GatewayPubSub:
 
 
 INBOX_LIMIT = 10_000
+MAX_OUTBOX = 200_000
 RINGS_KIND = 0x05
 
 
@@ -94,7 +95,7 @@ class WorkerLink:
         self.transport = transport
         self.ring_bytes = ring_bytes
         self.conns: dict[int, Conn] = {}
-        self._pumps: dict[int, asyncio.Task[None]] = {}
+        self._inbox_active = False
         self._writer: asyncio.StreamWriter | None = None
         self._queries: dict[int, asyncio.Future[int]] = {}
         self._query_ids = itertools.count(1)
@@ -116,6 +117,11 @@ class WorkerLink:
             if self._prod is None:
                 return
             self._out.append((kind, conn, payload))
+            if len(self._out) > MAX_OUTBOX:
+                log.error("gateway link is not draining (%d records queued); closing it", len(self._out))
+                if self._writer is not None:
+                    self._writer.close()
+                return
             if not self._flush_scheduled and not self._space_watched:
                 self._flush_scheduled = True
                 assert self._loop is not None
@@ -181,9 +187,14 @@ class WorkerLink:
                 self._paused = True  # backpressure: leave records in the ring until we catch up
                 return
             rows = cons.drain(256)
+            queued = False
             for kind, flags, conn, payload in rows:
-                self._inbox.append(link.Record(kind, flags, conn, payload))
-            if rows:
+                if kind == Kind.FRAME and not self._inbox and not self._inbox_active:
+                    self._feed(conn, payload)  # hot path: no extra loop iteration
+                else:
+                    self._inbox.append(link.Record(kind, flags, conn, payload))
+                    queued = True
+            if queued:
                 self._inbox_event.set()
             if len(rows) < 256 and cons.arm():
                 return  # armed: the event loop will call us when the doorbell rings
@@ -194,12 +205,27 @@ class WorkerLink:
             self._cons.disarm()
             self._pull()
 
+    def _feed(self, conn_id: int, payload: bytes) -> None:
+        conn = self.conns.get(conn_id)
+        if conn is None:
+            return
+        try:
+            text = payload.decode("utf-8")
+        except UnicodeDecodeError:
+            conn.close(1007, "invalid_utf8")
+            return
+        self.app.feed(conn, text)
+
     async def _inbox_loop(self) -> None:
         while True:
             await self._inbox_event.wait()
             self._inbox_event.clear()
-            while self._inbox:
-                await self._dispatch(self._inbox.popleft())
+            self._inbox_active = True
+            try:
+                while self._inbox:
+                    await self._dispatch(self._inbox.popleft())
+            finally:
+                self._inbox_active = False
             if self._paused:
                 self._paused = False
                 self._pull()
@@ -303,14 +329,7 @@ class WorkerLink:
     async def _dispatch(self, rec: link.Record) -> None:
         kind = rec.kind
         if kind == Kind.FRAME:
-            conn = self.conns.get(rec.conn)
-            if conn is not None:
-                try:
-                    text = rec.payload.decode("utf-8")
-                except UnicodeDecodeError:
-                    conn.close(1007, "invalid_utf8")
-                    return
-                await self.app.receive(conn, text)
+            self._feed(rec.conn, rec.payload)
         elif kind == Kind.CONNECT:
             await self._open_conn(rec)
         elif kind == Kind.CLOSED:
@@ -341,27 +360,17 @@ class WorkerLink:
         conn = self.app.new_conn(scope=scope, ip=ip)
         conn.id = rec.conn  # the gateway's id is the connection's identity everywhere
         conn.on_authenticated = lambda cid=rec.conn: self.send(Kind.AUTHED, cid)
+        # Frames go straight onto the (ordered) link: no per-connection queue or task. A close is a
+        # CLOSE record behind them, so everything sent before it is still delivered first.
+        conn.sink = lambda frame, cid=rec.conn: self.send(Kind.SEND, cid, frame)
+        conn.on_close = lambda c: self.send(
+            Kind.CLOSE, c.id, json.dumps({"code": c.close_code, "reason": c.close_reason}).encode()
+        )
         self.conns[rec.conn] = conn
         await self.app.connect(conn, hello=False)
-        self._pumps[rec.conn] = asyncio.create_task(self._pump(conn))
-
-    async def _pump(self, conn: "Conn") -> None:
-        """Move queued frames to the gateway; after a close, flush what is queued then tell it to close."""
-        q = conn.queue
-        while True:
-            frame = await q.get()
-            if frame:
-                self.send(Kind.SEND, conn.id, frame)
-            if conn.closed.is_set() and q.empty():
-                break
-        payload = json.dumps({"code": conn.close_code, "reason": conn.close_reason}).encode()
-        self.send(Kind.CLOSE, conn.id, payload)
 
     async def _drop_conn(self, conn_id: int) -> None:
         conn = self.conns.pop(conn_id, None)
-        task = self._pumps.pop(conn_id, None)
-        if task is not None:
-            task.cancel()
         if conn is not None:
             await self.app.disconnect(conn)
 

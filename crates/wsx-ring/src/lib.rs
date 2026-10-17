@@ -7,8 +7,8 @@
 
 #[cfg(feature = "tokio")]
 mod async_bell;
-pub mod fdpass;
 mod doorbell;
+pub mod fdpass;
 mod ring;
 mod shm;
 
@@ -16,7 +16,7 @@ mod shm;
 pub use async_bell::AsyncBell;
 pub use doorbell::Doorbell;
 pub use ring::{
-    channel, consumer, producer, Batch, Consumer, Corrupt, Frame, Parts, Producer, PushError, ALIGN, KIND_PAD,
-    REC_HDR,
+    channel, consumer, producer, Batch, Consumer, Corrupt, Frame, Parts, Producer, PushError,
+    ALIGN, KIND_PAD, REC_HDR,
 };
 pub use shm::Shm;

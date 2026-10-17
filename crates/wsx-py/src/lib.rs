@@ -9,12 +9,17 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyList, PyTuple};
 use wsx_ring::{Consumer, Parts, Producer, PushError};
 
-pyo3::create_exception!(_core, LinkError, PyRuntimeError, "The peer violated the ring protocol.");
+pyo3::create_exception!(
+    _core,
+    LinkError,
+    PyRuntimeError,
+    "The peer violated the ring protocol."
+);
 
 fn parts(fds: Vec<i32>, capacity: usize) -> PyResult<Parts> {
-    let arr: [i32; 5] = fds
-        .try_into()
-        .map_err(|_| PyValueError::new_err("expected exactly 5 file descriptors: shm, data r/w, space r/w"))?;
+    let arr: [i32; 5] = fds.try_into().map_err(|_| {
+        PyValueError::new_err("expected exactly 5 file descriptors: shm, data r/w, space r/w")
+    })?;
     // SAFETY: the Python caller hands over ownership of five descriptors it just received from
     // the gateway (documented in worker.py); nothing else uses them afterwards.
     Ok(unsafe { Parts::from_raw_fds(arr, capacity) })
@@ -35,12 +40,24 @@ impl RingConsumer {
         let rows = py
             .detach(|| {
                 let mut rows: Vec<(u8, u8, u64, Vec<u8>)> = Vec::new();
-                inner.drain(max, |f| rows.push((f.kind, f.flags, f.conn_id, f.payload.to_vec()))).map(|_| rows)
+                inner
+                    .drain(max, |f| {
+                        rows.push((f.kind, f.flags, f.conn_id, f.payload.to_vec()))
+                    })
+                    .map(|_| rows)
             })
             .map_err(|e| LinkError::new_err(e.to_string()))?;
         let out = PyList::empty(py);
         for (kind, flags, conn, payload) in rows {
-            out.append(PyTuple::new(py, [kind.into_pyobject(py)?.into_any(), flags.into_pyobject(py)?.into_any(), conn.into_pyobject(py)?.into_any(), PyBytes::new(py, &payload).into_any()])?)?;
+            out.append(PyTuple::new(
+                py,
+                [
+                    kind.into_pyobject(py)?.into_any(),
+                    flags.into_pyobject(py)?.into_any(),
+                    conn.into_pyobject(py)?.into_any(),
+                    PyBytes::new(py, &payload).into_any(),
+                ],
+            )?)?;
         }
         Ok(out)
     }
@@ -83,8 +100,13 @@ impl RingProducer {
         match py.detach(|| inner.push(kind, conn, payload)) {
             Ok(()) => Ok(true),
             Err(PushError::Full) => Ok(false),
-            Err(PushError::TooLarge) => Err(PyValueError::new_err(format!("payload exceeds ring maximum of {} bytes", self.inner.max_payload()))),
-            Err(PushError::ReservedKind) => Err(PyValueError::new_err("record kind 0xFF is reserved")),
+            Err(PushError::TooLarge) => Err(PyValueError::new_err(format!(
+                "payload exceeds ring maximum of {} bytes",
+                self.inner.max_payload()
+            ))),
+            Err(PushError::ReservedKind) => {
+                Err(PyValueError::new_err("record kind 0xFF is reserved"))
+            }
             Err(PushError::Corrupt) => Err(LinkError::new_err("the consumer corrupted the ring")),
         }
     }
@@ -99,7 +121,9 @@ impl RingProducer {
                 match b.push(*kind, *conn, payload) {
                     Ok(()) => n += 1,
                     Err(PushError::Full) => break,
-                    Err(PushError::Corrupt) => return Err("the consumer corrupted the ring".to_owned()),
+                    Err(PushError::Corrupt) => {
+                        return Err("the consumer corrupted the ring".to_owned())
+                    }
                     Err(e) => return Err(format!("{e:?}")),
                 }
             }
@@ -134,14 +158,16 @@ impl RingProducer {
 /// of the descriptors moves to the returned object.
 #[pyfunction]
 fn attach_consumer(fds: Vec<i32>, capacity: usize) -> PyResult<RingConsumer> {
-    let inner = wsx_ring::consumer(parts(fds, capacity)?).map_err(|e| PyOSError::new_err(e.to_string()))?;
+    let inner =
+        wsx_ring::consumer(parts(fds, capacity)?).map_err(|e| PyOSError::new_err(e.to_string()))?;
     Ok(RingConsumer { inner })
 }
 
 /// Attach the writing end. Same descriptor order as `attach_consumer`.
 #[pyfunction]
 fn attach_producer(fds: Vec<i32>, capacity: usize) -> PyResult<RingProducer> {
-    let inner = wsx_ring::producer(parts(fds, capacity)?).map_err(|e| PyOSError::new_err(e.to_string()))?;
+    let inner =
+        wsx_ring::producer(parts(fds, capacity)?).map_err(|e| PyOSError::new_err(e.to_string()))?;
     Ok(RingProducer { inner })
 }
 

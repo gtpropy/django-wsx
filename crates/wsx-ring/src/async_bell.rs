@@ -16,7 +16,8 @@ pub struct AsyncBell {
 impl AsyncBell {
     pub fn new(fd: OwnedFd) -> io::Result<Self> {
         // SAFETY: `OwnedFd` keeps the descriptor open, unchanged, for as long as the AsyncFd lives.
-        let inner = unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) }.map_err(|e| e.into_parts().1)?;
+        let inner = unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) }
+            .map_err(|e| e.into_parts().1)?;
         Ok(Self { inner })
     }
 

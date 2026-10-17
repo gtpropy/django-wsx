@@ -83,7 +83,11 @@ struct Limited {
 }
 
 impl AsyncRead for Limited {
-    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
         let me = &mut *self;
         if !me.open.load(Ordering::Relaxed) {
             if me.budget == 0 {
@@ -100,7 +104,11 @@ impl AsyncRead for Limited {
 }
 
 impl AsyncWrite for Limited {
-    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
         Pin::new(&mut self.inner).poll_write(cx, buf)
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
@@ -120,7 +128,10 @@ struct ReqInfo {
 }
 
 fn reject(status: u16, msg: &str) -> ErrorResponse {
-    http::Response::builder().status(status).body(Some(msg.to_owned())).expect("static response")
+    http::Response::builder()
+        .status(status)
+        .body(Some(msg.to_owned()))
+        .expect("static response")
 }
 
 fn text(b: Bytes) -> Option<Message> {
@@ -145,6 +156,8 @@ enum Flow {
 async fn conn_task(stream: TcpStream, peer: SocketAddr, reg: Arc<Registry>, cfg: Arc<Config>) {
     let info: Arc<Mutex<Option<ReqInfo>>> = Arc::new(Mutex::new(None));
     let (info2, cfg2) = (info.clone(), cfg.clone());
+    // The handshake callback's error type is fixed by tungstenite.
+    #[allow(clippy::result_large_err)]
     let callback = move |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
         if let Some(allowed) = &cfg2.origins {
             let origin = req.headers().get("origin").and_then(|v| v.to_str().ok());
@@ -157,25 +170,47 @@ async fn conn_task(stream: TcpStream, peer: SocketAddr, reg: Arc<Registry>, cfg:
         *info2.lock().unwrap() = Some(ReqInfo {
             path: req.uri().path().to_owned(),
             query: req.uri().query().unwrap_or("").to_owned(),
-            headers: req.headers().iter().map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_owned())).collect(),
+            headers: req
+                .headers()
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_owned()))
+                .collect(),
         });
         Ok(resp)
     };
-    let ws_cfg = WebSocketConfig::default().max_message_size(Some(cfg.max_frame)).max_frame_size(Some(cfg.max_frame));
+    let ws_cfg = WebSocketConfig::default()
+        .max_message_size(Some(cfg.max_frame))
+        .max_frame_size(Some(cfg.max_frame));
     let open = Arc::new(AtomicBool::new(false));
-    let limited = Limited { inner: stream, budget: cfg.max_handshake_bytes, open: open.clone() };
+    let limited = Limited {
+        inner: stream,
+        budget: cfg.max_handshake_bytes,
+        open: open.clone(),
+    };
     // A client that never finishes the upgrade (slowloris) or sends an endless header block is dropped.
-    let ws = match tokio::time::timeout(cfg.handshake_timeout, accept_hdr_async_with_config(limited, callback, Some(ws_cfg))).await {
+    let ws = match tokio::time::timeout(
+        cfg.handshake_timeout,
+        accept_hdr_async_with_config(limited, callback, Some(ws_cfg)),
+    )
+    .await
+    {
         Ok(Ok(ws)) => ws,
         _ => return,
     };
     open.store(true, Ordering::Relaxed);
-    let Some(info) = info.lock().unwrap().take() else { return };
+    let Some(info) = info.lock().unwrap().take() else {
+        return;
+    };
     run_conn(ws, peer, info, reg, cfg).await;
 }
 
 async fn close_now(mut ws: Ws, code: u16, reason: &str) {
-    let _ = ws.close(Some(CloseFrame { code: CloseCode::from(code), reason: reason.into() })).await;
+    let _ = ws
+        .close(Some(CloseFrame {
+            code: CloseCode::from(code),
+            reason: reason.into(),
+        }))
+        .await;
 }
 
 async fn run_conn(ws: Ws, peer: SocketAddr, info: ReqInfo, reg: Arc<Registry>, cfg: Arc<Config>) {
@@ -186,7 +221,9 @@ async fn run_conn(ws: Ws, peer: SocketAddr, info: ReqInfo, reg: Arc<Registry>, c
     let (tx, mut rx) = mpsc::channel::<Out>(cfg.queue);
     let core = ConnCore::new(id, worker.id, tx);
     reg.add_conn(core.clone());
-    worker.conns.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    worker
+        .conns
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
     let connect = serde_json::json!({
         "ip": peer.ip().to_string(), "path": info.path, "query": info.query,
@@ -261,12 +298,25 @@ async fn run_conn(ws: Ws, peer: SocketAddr, info: ReqInfo, reg: Arc<Registry>, c
     };
 
     reg.remove_conn(id);
-    worker.conns.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    worker
+        .conns
+        .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     let closed = serde_json::json!({ "code": close.as_ref().map_or(1000, |c| c.0) });
-    let _ = worker.tx.try_send(Outgoing::new(kind::CLOSED, id, closed.to_string().into_bytes()));
+    let _ = worker.tx.try_send(Outgoing::new(
+        kind::CLOSED,
+        id,
+        closed.to_string().into_bytes(),
+    ));
     if let Some((code, reason)) = close {
-        let frame = CloseFrame { code: CloseCode::from(code), reason: reason.into() };
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), sink.send(Message::Close(Some(frame)))).await;
+        let frame = CloseFrame {
+            code: CloseCode::from(code),
+            reason: reason.into(),
+        };
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            sink.send(Message::Close(Some(frame))),
+        )
+        .await;
     }
     let _ = sink.close().await;
 }
@@ -294,18 +344,36 @@ async fn on_text(
         if let Err(retry) = b.take(*rate, charge, Instant::now()) {
             match &pk {
                 Peek::Call { id: None, .. } | Peek::Cancel => {} // notifications get no reply
-                Peek::Call { id, .. } => core.push(Out::Frame(frames::error(*id, "rate_limited", 429, "Too many requests", Some(retry.as_secs_f64())))),
-                _ => core.push(Out::Frame(frames::error(None, "rate_limited", 429, "Too many requests", Some(retry.as_secs_f64())))),
+                Peek::Call { id, .. } => core.push(Out::Frame(frames::error(
+                    *id,
+                    "rate_limited",
+                    429,
+                    "Too many requests",
+                    Some(retry.as_secs_f64()),
+                ))),
+                _ => core.push(Out::Frame(frames::error(
+                    None,
+                    "rate_limited",
+                    429,
+                    "Too many requests",
+                    Some(retry.as_secs_f64()),
+                ))),
             }
             return Flow::Continue;
         }
     }
     match pk {
-        Peek::Call { id: Some(id), method: "sys.ping" } => {
+        Peek::Call {
+            id: Some(id),
+            method: "sys.ping",
+        } => {
             core.push(Out::Frame(frames::result(id, "\"pong\"")));
             return Flow::Continue;
         }
-        Peek::Call { id, method: "sys.resume" } => {
+        Peek::Call {
+            id,
+            method: "sys.resume",
+        } => {
             let Some(id) = id else { return Flow::Continue };
             resume(data, id, core, reg, authed || !auth_required);
             return Flow::Continue;
@@ -321,14 +389,26 @@ async fn on_text(
 
 fn resume(data: &[u8], id: &str, core: &Arc<ConnCore>, reg: &Arc<Registry>, ok: bool) {
     if !ok {
-        core.push(Out::Frame(frames::error(Some(id), "unauthenticated", 401, "Authentication required", None)));
+        core.push(Out::Frame(frames::error(
+            Some(id),
+            "unauthenticated",
+            401,
+            "Authentication required",
+            None,
+        )));
         return;
     }
     let topics = serde_json::from_slice::<serde_json::Value>(data)
         .ok()
         .and_then(|v| v.get("params")?.get("topics")?.as_object().cloned());
     let Some(topics) = topics else {
-        core.push(Out::Frame(frames::error(Some(id), "validation_failed", 422, "Expected an object of topic -> last seq.", None)));
+        core.push(Out::Frame(frames::error(
+            Some(id),
+            "validation_failed",
+            422,
+            "Expected an object of topic -> last seq.",
+            None,
+        )));
         return;
     };
     let mut gaps: Vec<&str> = Vec::new();
@@ -342,5 +422,8 @@ fn resume(data: &[u8], id: &str, core: &Arc<ConnCore>, reg: &Arc<Registry>, ok: 
         }
     }
     let gaps_json = serde_json::to_string(&gaps).unwrap_or_else(|_| "[]".into());
-    core.push(Out::Frame(frames::result(id, &format!("{{\"gaps\":{gaps_json}}}"))));
+    core.push(Out::Frame(frames::result(
+        id,
+        &format!("{{\"gaps\":{gaps_json}}}"),
+    )));
 }

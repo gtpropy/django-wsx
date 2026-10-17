@@ -15,4 +15,5 @@ dist/
 fuzz/artifacts/
 fuzz/corpus/
 fuzz/target/
+python/wsx/bin/
 target/

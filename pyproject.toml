@@ -8,7 +8,8 @@ version = "0.2.0.dev0"
 description = "DRF-style realtime for Python: Resources, live updates, and a Rust gateway. Standalone or Django."
 readme = "README.MD"
 requires-python = ">=3.11"
-license = { file = "LICENSE" }
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 authors = [{ name = "YOUR NAME" }]
 keywords = ["django", "websocket", "realtime", "drf", "rpc", "pubsub"]
 classifiers = [
@@ -16,7 +17,7 @@ classifiers = [
     "Framework :: Django",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
-    "License :: OSI Approved :: MIT License",
+    "License :: OSI Approved :: Apache Software License",
     "Intended Audience :: Developers",
     "Topic :: Internet :: WWW/HTTP",
     "Topic :: Software Development :: Libraries :: Application Frameworks",
@@ -36,6 +37,7 @@ python-source = "python"
 module-name = "wsx._core"
 manifest-path = "crates/wsx-py/Cargo.toml"
 features = ["extension-module"]
+include = [{ path = "python/wsx/bin/*", format = "wheel" }]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

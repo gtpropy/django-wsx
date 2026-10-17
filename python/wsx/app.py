@@ -299,6 +299,10 @@ class WSX:
 
     # ---------------------------------------------------------------- receive
     async def receive(self, conn: Conn, data: bytes | str) -> None:
+        self.feed(conn, data)
+
+    def feed(self, conn: Conn, data: bytes | str) -> None:
+        """Accept one client frame. Never awaits: handlers run as tasks (eagerly, where the loop allows)."""
         if len(data) > self.max_frame:
             conn.close(1009, "frame_too_large")
             return
@@ -325,7 +329,9 @@ class WSX:
             if key in conn.inflight:
                 self._error(conn, f, InvalidRequest("duplicate in-flight id"))
                 continue
-            conn.inflight[key] = asyncio.create_task(self._handle(conn, f, key))
+            task = asyncio.create_task(self._handle(conn, f, key))
+            if not task.done():  # under an eager task factory a short handler has already finished
+                conn.inflight[key] = task
 
     def _error(self, conn: Conn, call: Call, err: APIError) -> None:
         if call.id is not None:

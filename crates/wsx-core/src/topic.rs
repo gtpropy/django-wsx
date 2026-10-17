@@ -11,7 +11,11 @@ pub struct TopicState {
 
 impl TopicState {
     pub fn new(cap: usize) -> Self {
-        Self { seq: 0, log: VecDeque::new(), cap }
+        Self {
+            seq: 0,
+            log: VecDeque::new(),
+            cap,
+        }
     }
 
     pub fn seq(&self) -> u64 {
@@ -44,9 +48,13 @@ impl TopicState {
             return Some(Vec::new());
         }
         match self.log.front() {
-            Some((first, _)) if *first <= after + 1 => {
-                Some(self.log.iter().filter(|(s, _)| *s > after).map(|(_, f)| f.clone()).collect())
-            }
+            Some((first, _)) if *first <= after + 1 => Some(
+                self.log
+                    .iter()
+                    .filter(|(s, _)| *s > after)
+                    .map(|(_, f)| f.clone())
+                    .collect(),
+            ),
             _ => None,
         }
     }
@@ -69,7 +77,10 @@ mod tests {
         push(&mut t, 5); // seq 1..5, log keeps 3,4,5
         assert_eq!(t.replay(5), Some(vec![]));
         assert_eq!(t.replay(9), Some(vec![]));
-        assert_eq!(t.replay(2).unwrap(), vec![Bytes::from("f3"), Bytes::from("f4"), Bytes::from("f5")]);
+        assert_eq!(
+            t.replay(2).unwrap(),
+            vec![Bytes::from("f3"), Bytes::from("f4"), Bytes::from("f5")]
+        );
         assert_eq!(t.replay(4).unwrap(), vec![Bytes::from("f5")]);
         assert_eq!(t.replay(1), None); // seq 2 fell out of the buffer
         assert_eq!(t.replay(0), None);

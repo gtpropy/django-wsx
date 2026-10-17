@@ -30,7 +30,13 @@ pub fn event(topic: &str, name: &str, seq: u64, data: &[u8]) -> Bytes {
 }
 
 /// `{"id":<id|null>,"error":{...}}`. `id` is raw JSON already validated by `peek`.
-pub fn error(id: Option<&str>, code: &str, status: u16, message: &str, retry_after: Option<f64>) -> Bytes {
+pub fn error(
+    id: Option<&str>,
+    code: &str,
+    status: u16,
+    message: &str,
+    retry_after: Option<f64>,
+) -> Bytes {
     let mut v = Vec::with_capacity(128);
     v.extend_from_slice(b"{\"id\":");
     v.extend_from_slice(id.unwrap_or("null").as_bytes());
@@ -75,16 +81,32 @@ mod tests {
 
     #[test]
     fn error_frames() {
-        let v = parse(&error(Some("\"k\""), "rate_limited", 429, "slow \"down\"", Some(0.5)));
+        let v = parse(&error(
+            Some("\"k\""),
+            "rate_limited",
+            429,
+            "slow \"down\"",
+            Some(0.5),
+        ));
         assert_eq!(v["id"], "k");
         assert_eq!(v["error"]["code"], "rate_limited");
         assert_eq!(v["error"]["retry_after"], 0.5);
-        assert_eq!(parse(&error(None, "parse_error", 400, "x", None))["id"], serde_json::Value::Null);
+        assert_eq!(
+            parse(&error(None, "parse_error", 400, "x", None))["id"],
+            serde_json::Value::Null
+        );
     }
 
     #[test]
     fn json_value_check() {
-        for ok in [&b"1"[..], b"\"s\"", b"{}", b"[1,2]", b"null", b" {\"a\":1} "] {
+        for ok in [
+            &b"1"[..],
+            b"\"s\"",
+            b"{}",
+            b"[1,2]",
+            b"null",
+            b" {\"a\":1} ",
+        ] {
             assert!(is_json_value(ok), "{ok:?}");
         }
         for bad in [&b""[..], b"{", b"1 2", b"{} {}", b"nul", b"\xff"] {

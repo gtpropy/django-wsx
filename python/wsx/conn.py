@@ -48,6 +48,8 @@ class Conn:
         self.close_reason = ""
         self._pending_close: tuple[int, str] | None = None
         self.on_authenticated: Any = None
+        self.sink: Any = None  # worker mode: frames go straight to the gateway link, no queue, no pump task
+        self.on_close: Any = None
         self.inflight: dict[Any, asyncio.Task[Any]] = {}
         self.lanes: dict[str, asyncio.Lock] = {}
 
@@ -63,6 +65,9 @@ class Conn:
         # the gateway flushes the queue before sending the close frame.
         if self.gone:
             return False
+        if self.sink is not None:
+            self.sink(frame)
+            return True
         try:
             self.queue.put_nowait(frame)
             return True
@@ -74,10 +79,13 @@ class Conn:
         if not self.closed.is_set():
             self.close_code, self.close_reason = code, reason
             self.closed.set()
-            try:
-                self.queue.put_nowait(b"")  # wake writers; an empty frame is never a real frame
-            except asyncio.QueueFull:
-                pass
+            if self.on_close is not None:
+                self.on_close(self)
+            else:
+                try:
+                    self.queue.put_nowait(b"")  # wake writers; an empty frame is never a real frame
+                except asyncio.QueueFull:
+                    pass
 
     def close_later(self, code: int, reason: str = "") -> None:
         """Close once the current call has sent its reply (so a final error is delivered)."""

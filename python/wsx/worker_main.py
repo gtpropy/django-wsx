@@ -29,8 +29,14 @@ def main() -> int:
         uvloop.install()
     except ImportError:
         pass
+    async def main() -> None:
+        eager = getattr(asyncio, "eager_task_factory", None)  # Python 3.12+: short handlers skip the scheduler
+        if eager is not None:
+            asyncio.get_running_loop().set_task_factory(eager)
+        await run_worker(app, ns.socket, token, worker_id=ns.id, transport=ns.transport)
+
     try:
-        asyncio.run(run_worker(app, ns.socket, token, worker_id=ns.id, transport=ns.transport))
+        asyncio.run(main())
     except KeyboardInterrupt:
         pass
     return 0

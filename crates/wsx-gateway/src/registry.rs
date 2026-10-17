@@ -1,8 +1,8 @@
 //! Connections, topics, fan-out. Sharded locks; no lock is ever held across an await.
 
 use std::collections::{HashMap, HashSet};
-use std::net::IpAddr;
 use std::hash::{BuildHasher, RandomState};
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -31,7 +31,11 @@ pub struct Outgoing {
 
 impl Outgoing {
     pub fn new(kind: u8, conn: u64, payload: impl Into<Bytes>) -> Self {
-        Self { kind, conn, payload: payload.into() }
+        Self {
+            kind,
+            conn,
+            payload: payload.into(),
+        }
     }
 }
 
@@ -54,7 +58,14 @@ pub struct ConnCore {
 
 impl ConnCore {
     pub fn new(id: u64, worker: u64, tx: mpsc::Sender<Out>) -> Arc<Self> {
-        Arc::new(Self { id, worker, tx, kill_code: AtomicU16::new(0), kill: Notify::new(), topics: Mutex::new(HashSet::new()) })
+        Arc::new(Self {
+            id,
+            worker,
+            tx,
+            kill_code: AtomicU16::new(0),
+            kill: Notify::new(),
+            topics: Mutex::new(HashSet::new()),
+        })
     }
 
     /// Queue for the client without ever blocking. A full queue means a slow consumer: drop it.
@@ -134,7 +145,12 @@ impl Registry {
     }
 
     /// Admission control: refuse the connection if a limit is hit. Dropping the guard releases the slot.
-    pub fn admit(self: &Arc<Self>, ip: IpAddr, max_total: usize, max_per_ip: usize) -> Option<Admission> {
+    pub fn admit(
+        self: &Arc<Self>,
+        ip: IpAddr,
+        max_total: usize,
+        max_per_ip: usize,
+    ) -> Option<Admission> {
         let mut g = self.admitted.lock().unwrap();
         if g.0 >= max_total {
             return None;
@@ -145,7 +161,10 @@ impl Registry {
         }
         *per += 1;
         g.0 += 1;
-        Some(Admission { reg: self.clone(), ip })
+        Some(Admission {
+            reg: self.clone(),
+            ip,
+        })
     }
 
     fn topic_shard(&self, topic: &str) -> &Mutex<HashMap<String, Topic>> {
@@ -162,7 +181,11 @@ impl Registry {
 
     // ---- workers ----
     pub fn add_worker(&self, tx: mpsc::Sender<Outgoing>) -> Arc<Worker> {
-        let w = Arc::new(Worker { id: self.next_worker.fetch_add(1, Ordering::Relaxed), tx, conns: AtomicUsize::new(0) });
+        let w = Arc::new(Worker {
+            id: self.next_worker.fetch_add(1, Ordering::Relaxed),
+            tx,
+            conns: AtomicUsize::new(0),
+        });
         self.workers.lock().unwrap().push(w.clone());
         w
     }
@@ -173,7 +196,13 @@ impl Registry {
 
     /// Least-loaded live worker.
     pub fn pick_worker(&self) -> Option<Arc<Worker>> {
-        self.workers.lock().unwrap().iter().filter(|w| !w.tx.is_closed()).min_by_key(|w| w.conns.load(Ordering::Relaxed)).cloned()
+        self.workers
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|w| !w.tx.is_closed())
+            .min_by_key(|w| w.conns.load(Ordering::Relaxed))
+            .cloned()
     }
 
     pub fn worker_count(&self) -> usize {
@@ -190,7 +219,10 @@ impl Registry {
 
     // ---- connections ----
     pub fn add_conn(&self, core: Arc<ConnCore>) {
-        self.conn_shard(core.id).write().unwrap().insert(core.id, core);
+        self.conn_shard(core.id)
+            .write()
+            .unwrap()
+            .insert(core.id, core);
     }
 
     pub fn conn(&self, id: u64) -> Option<Arc<ConnCore>> {
@@ -239,7 +271,10 @@ impl Registry {
     pub fn subscribe(&self, core: &Arc<ConnCore>, topic: &str) -> u64 {
         core.topics.lock().unwrap().insert(topic.to_owned());
         let mut shard = self.topic_shard(topic).lock().unwrap();
-        let t = shard.entry(topic.to_owned()).or_insert_with(|| Topic { subs: HashMap::new(), state: TopicState::new(self.replay) });
+        let t = shard.entry(topic.to_owned()).or_insert_with(|| Topic {
+            subs: HashMap::new(),
+            state: TopicState::new(self.replay),
+        });
         t.subs.insert(core.id, core.clone());
         t.state.seq()
     }
@@ -257,25 +292,48 @@ impl Registry {
     }
 
     pub fn count(&self, topic: &str) -> u64 {
-        self.topic_shard(topic).lock().unwrap().get(topic).map_or(0, |t| t.subs.len() as u64)
+        self.topic_shard(topic)
+            .lock()
+            .unwrap()
+            .get(topic)
+            .map_or(0, |t| t.subs.len() as u64)
     }
 
     pub fn seq(&self, topic: &str) -> u64 {
-        self.topic_shard(topic).lock().unwrap().get(topic).map_or(0, |t| t.state.seq())
+        self.topic_shard(topic)
+            .lock()
+            .unwrap()
+            .get(topic)
+            .map_or(0, |t| t.state.seq())
     }
 
     /// Assign a seq, encode once, fan out the same `Bytes` to every subscriber.
     /// `data` must already be validated JSON. Returns the seq (0 for ephemeral events).
-    pub fn publish(&self, topic: &str, event: &str, data: &[u8], log: bool, exclude: Option<u64>) -> u64 {
+    pub fn publish(
+        &self,
+        topic: &str,
+        event: &str,
+        data: &[u8],
+        log: bool,
+        exclude: Option<u64>,
+    ) -> u64 {
         let mut shard = self.topic_shard(topic).lock().unwrap();
         if shard.len() > self.max_topics {
             // Bound memory: forget some idle topics (no subscribers) to make room.
-            let idle: Vec<String> = shard.iter().filter(|(_, t)| t.subs.is_empty()).map(|(k, _)| k.clone()).take(16).collect();
+            let idle: Vec<String> = shard
+                .iter()
+                .filter(|(_, t)| t.subs.is_empty())
+                .map(|(k, _)| k.clone())
+                .take(16)
+                .collect();
             for k in idle {
                 shard.remove(&k);
             }
         }
-        let t = shard.entry(topic.to_owned()).or_insert_with(|| Topic { subs: HashMap::new(), state: TopicState::new(self.replay) });
+        let t = shard.entry(topic.to_owned()).or_insert_with(|| Topic {
+            subs: HashMap::new(),
+            state: TopicState::new(self.replay),
+        });
         let seq = t.state.next(log);
         let frame = frames::event(topic, event, seq, data);
         t.state.record(seq, frame.clone());
@@ -364,7 +422,10 @@ mod tests {
         reg.subscribe(&a, "x");
         reg.subscribe(&a, "y");
         reg.remove_conn(a.id);
-        assert_eq!((reg.count("x"), reg.count("y"), reg.conn_count()), (0, 0, 0));
+        assert_eq!(
+            (reg.count("x"), reg.count("y"), reg.conn_count()),
+            (0, 0, 0)
+        );
     }
 
     #[test]

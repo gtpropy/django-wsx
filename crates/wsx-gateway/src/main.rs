@@ -18,9 +18,14 @@ async fn main() {
         }
     };
     // Supervisors and tests wait for this line.
-    println!("wsx-gateway ready ws={} link={}", handle.ws_addr, sock.display());
+    println!(
+        "wsx-gateway ready ws={} link={}",
+        handle.ws_addr,
+        sock.display()
+    );
 
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal");
+    let mut term =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal");
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {}
         _ = term.recv() => {}

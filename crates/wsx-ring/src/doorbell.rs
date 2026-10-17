@@ -65,7 +65,11 @@ impl Doorbell {
     /// Block until rung or `timeout` passes. Returns true if a ring was consumed.
     pub fn wait(&self, timeout: Option<Duration>) -> io::Result<bool> {
         let ms = timeout.map_or(-1, |d| d.as_millis().min(i32::MAX as u128) as i32);
-        let mut pfd = libc::pollfd { fd: self.r.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        let mut pfd = libc::pollfd {
+            fd: self.r.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
         loop {
             // SAFETY: pfd is a valid pollfd and nfds is 1.
             let n = unsafe { libc::poll(&mut pfd, 1, ms) };

@@ -59,7 +59,10 @@ struct Hello<'a> {
 }
 
 async fn handle(mut stream: UnixStream, reg: Arc<Registry>, cfg: Arc<Config>) {
-    let mut dec = Decoder::new(cfg.max_frame.clamp(1024 * 1024, record::DEFAULT_MAX_PAYLOAD));
+    let mut dec = Decoder::new(
+        cfg.max_frame
+            .clamp(1024 * 1024, record::DEFAULT_MAX_PAYLOAD),
+    );
 
     // ---- handshake: first record must be HELLO with the shared token ----
     let first = tokio::time::timeout(HELLO_TIMEOUT, async {
@@ -75,11 +78,15 @@ async fn handle(mut stream: UnixStream, reg: Arc<Registry>, cfg: Arc<Config>) {
         }
     })
     .await;
-    let Some(Some(first)) = first.ok() else { return };
+    let Some(Some(first)) = first.ok() else {
+        return;
+    };
     if first.kind != kind::HELLO {
         return;
     }
-    let Ok(hello) = serde_json::from_slice::<Hello>(&first.payload) else { return };
+    let Ok(hello) = serde_json::from_slice::<Hello>(&first.payload) else {
+        return;
+    };
     if !bool::from(hello.token.as_bytes().ct_eq(cfg.link_token.as_bytes())) {
         eprintln!("wsx-gateway: worker presented a bad link token");
         return;
@@ -92,8 +99,14 @@ async fn handle(mut stream: UnixStream, reg: Arc<Registry>, cfg: Arc<Config>) {
     let hello_frame = frames::hello(hello_obj.get().as_bytes());
     let auth_required = hello.auth == "required";
     let use_ring = hello.transport == "ring";
-    let ring_bytes = if hello.ring_bytes == 0 { DEFAULT_RING_BYTES } else { hello.ring_bytes };
-    if use_ring && !(64 * 1024..=512 * 1024 * 1024).contains(&ring_bytes) || (use_ring && !ring_bytes.is_power_of_two()) {
+    let ring_bytes = if hello.ring_bytes == 0 {
+        DEFAULT_RING_BYTES
+    } else {
+        hello.ring_bytes
+    };
+    if use_ring
+        && (!(64 * 1024..=512 * 1024 * 1024).contains(&ring_bytes) || !ring_bytes.is_power_of_two())
+    {
         eprintln!("wsx-gateway: worker asked for an invalid ring size {ring_bytes}");
         return;
     }
@@ -118,7 +131,12 @@ async fn handle(mut stream: UnixStream, reg: Arc<Registry>, cfg: Arc<Config>) {
         reg.set_hello(hello_frame, auth_required);
         let worker = reg.add_worker(tx);
         let (rd, _wr) = stream.into_split();
-        let mut reader = tokio::spawn(ring_reader(cons, reg.clone(), worker.clone(), stop_rx.clone()));
+        let mut reader = tokio::spawn(ring_reader(
+            cons,
+            reg.clone(),
+            worker.clone(),
+            stop_rx.clone(),
+        ));
         let mut writer = tokio::spawn(ring_writer(prod, rx, stop_rx.clone()));
         // The link lives while all three live: socket (liveness), reader, writer. Whichever ends
         // first -- worker exit, corrupt ring, dead writer -- takes the whole link down.
@@ -200,7 +218,12 @@ async fn finish<'a>(
 }
 
 /// Send the ring descriptors in one `sendmsg`: [gateway->worker ring][worker->gateway ring].
-async fn send_rings(stream: &UnixStream, g2w: &Parts, w2g: &Parts, cap: usize) -> std::io::Result<()> {
+async fn send_rings(
+    stream: &UnixStream,
+    g2w: &Parts,
+    w2g: &Parts,
+    cap: usize,
+) -> std::io::Result<()> {
     let a = g2w.try_clone()?.into_fds();
     let b = w2g.try_clone()?.into_fds();
     let fds: Vec<RawFd> = a.iter().chain(b.iter()).map(|f| f.as_raw_fd()).collect();
@@ -208,9 +231,15 @@ async fn send_rings(stream: &UnixStream, g2w: &Parts, w2g: &Parts, cap: usize) -
     let rec = record::encode(RINGS, 0, 0, body.as_bytes());
     loop {
         stream.writable().await?;
-        match stream.try_io(Interest::WRITABLE, || fdpass::send_fds(stream.as_raw_fd(), &rec, &fds)) {
+        match stream.try_io(Interest::WRITABLE, || {
+            fdpass::send_fds(stream.as_raw_fd(), &rec, &fds)
+        }) {
             Ok(n) if n == rec.len() => return Ok(()),
-            Ok(_) => return Err(std::io::Error::other("short write while sending ring descriptors")),
+            Ok(_) => {
+                return Err(std::io::Error::other(
+                    "short write while sending ring descriptors",
+                ))
+            }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
             Err(e) => return Err(e),
         }
@@ -228,7 +257,11 @@ async fn wait_for_eof(mut rd: tokio::net::unix::OwnedReadHalf, mut stop: watch::
     }
 }
 
-async fn uds_writer(mut wr: tokio::net::unix::OwnedWriteHalf, mut rx: mpsc::Receiver<Outgoing>, mut stop: watch::Receiver<bool>) {
+async fn uds_writer(
+    mut wr: tokio::net::unix::OwnedWriteHalf,
+    mut rx: mpsc::Receiver<Outgoing>,
+    mut stop: watch::Receiver<bool>,
+) {
     let mut buf = BytesMut::with_capacity(64 * 1024);
     loop {
         let first = tokio::select! {
@@ -251,7 +284,12 @@ async fn uds_writer(mut wr: tokio::net::unix::OwnedWriteHalf, mut rx: mpsc::Rece
     }
 }
 
-async fn ring_reader(mut cons: Consumer, reg: Arc<Registry>, worker: Arc<Worker>, mut stop: watch::Receiver<bool>) {
+async fn ring_reader(
+    mut cons: Consumer,
+    reg: Arc<Registry>,
+    worker: Arc<Worker>,
+    mut stop: watch::Receiver<bool>,
+) {
     let afd = match cons.data_fd_dup().and_then(AsyncBell::new) {
         Ok(a) => a,
         Err(e) => {
@@ -266,7 +304,12 @@ async fn ring_reader(mut cons: Consumer, reg: Arc<Registry>, worker: Arc<Worker>
         }
         let mut batch: Vec<Record> = Vec::new();
         let n = match cons.drain(BATCH, |f| {
-            batch.push(Record { kind: f.kind, flags: f.flags, conn: f.conn_id, payload: Bytes::copy_from_slice(f.payload) })
+            batch.push(Record {
+                kind: f.kind,
+                flags: f.flags,
+                conn: f.conn_id,
+                payload: Bytes::copy_from_slice(f.payload),
+            })
         }) {
             Ok(n) => n,
             Err(e) => {
@@ -299,7 +342,11 @@ async fn ring_reader(mut cons: Consumer, reg: Arc<Registry>, worker: Arc<Worker>
     }
 }
 
-async fn ring_writer(mut prod: Producer, mut rx: mpsc::Receiver<Outgoing>, mut stop: watch::Receiver<bool>) {
+async fn ring_writer(
+    mut prod: Producer,
+    mut rx: mpsc::Receiver<Outgoing>,
+    mut stop: watch::Receiver<bool>,
+) {
     let afd = match prod.space_fd_dup().and_then(AsyncBell::new) {
         Ok(a) => a,
         Err(e) => {
@@ -368,30 +415,55 @@ fn clamp_close(code: u16) -> u16 {
 async fn dispatch(rec: Record, reg: &Arc<Registry>, worker: &Arc<Worker>) {
     match rec.kind {
         kind::PING => {
-            let _ = worker.tx.send(Outgoing::new(kind::PONG, 0, Bytes::new())).await;
+            let _ = worker
+                .tx
+                .send(Outgoing::new(kind::PONG, 0, Bytes::new()))
+                .await;
         }
         kind::QUERY => {
             if let Some((req, what, topic)) = payload::decode_query(&rec.payload) {
                 if topic.len() > MAX_TOPIC {
                     return;
                 }
-                let v = if what == payload::Q_SEQ { reg.seq(topic) } else { reg.count(topic) };
-                let _ = worker.tx.send(Outgoing::new(kind::QUERY_RES, 0, payload::encode_query_res(req, v).to_vec())).await;
+                let v = if what == payload::Q_SEQ {
+                    reg.seq(topic)
+                } else {
+                    reg.count(topic)
+                };
+                let _ = worker
+                    .tx
+                    .send(Outgoing::new(
+                        kind::QUERY_RES,
+                        0,
+                        payload::encode_query_res(req, v).to_vec(),
+                    ))
+                    .await;
             }
         }
         kind::PUBLISH => {
-            let Some(p) = payload::decode_publish(&rec.payload) else { return };
-            if p.topic.is_empty() || p.topic.len() > MAX_TOPIC || p.event.is_empty() || p.event.len() > MAX_EVENT {
+            let Some(p) = payload::decode_publish(&rec.payload) else {
+                return;
+            };
+            if p.topic.is_empty()
+                || p.topic.len() > MAX_TOPIC
+                || p.event.is_empty()
+                || p.event.len() > MAX_EVENT
+            {
                 return;
             }
             if !frames::is_json_value(&p.data) {
-                eprintln!("wsx-gateway: worker {} sent invalid JSON in PUBLISH; dropped", worker.id);
+                eprintln!(
+                    "wsx-gateway: worker {} sent invalid JSON in PUBLISH; dropped",
+                    worker.id
+                );
                 return;
             }
             reg.publish(&p.topic, &p.event, &p.data, p.log, p.exclude);
         }
         kind::SEND | kind::CLOSE | kind::SUBSCRIBE | kind::UNSUBSCRIBE | kind::AUTHED => {
-            let Some(core) = reg.conn(rec.conn) else { return };
+            let Some(core) = reg.conn(rec.conn) else {
+                return;
+            };
             if core.worker != worker.id {
                 return; // a worker can only act on its own connections
             }
@@ -406,12 +478,17 @@ async fn dispatch(rec: Record, reg: &Arc<Registry>, worker: &Arc<Worker>) {
                         #[serde(default)]
                         reason: String,
                     }
-                    let c: C = serde_json::from_slice(&rec.payload).unwrap_or(C { code: 1000, reason: String::new() });
+                    let c: C = serde_json::from_slice(&rec.payload).unwrap_or(C {
+                        code: 1000,
+                        reason: String::new(),
+                    });
                     let reason: String = c.reason.chars().take(60).collect();
                     core.push(Out::Close(clamp_close(c.code), reason));
                 }
                 kind::SUBSCRIBE | kind::UNSUBSCRIBE => {
-                    let Ok(topic) = std::str::from_utf8(&rec.payload) else { return };
+                    let Ok(topic) = std::str::from_utf8(&rec.payload) else {
+                        return;
+                    };
                     if topic.is_empty() || topic.len() > MAX_TOPIC {
                         return;
                     }

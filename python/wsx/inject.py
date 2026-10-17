@@ -178,6 +178,8 @@ async def resolve(plan: Plan, ctx: CallContext) -> dict[str, Any]:
                     raise ValidationFailed({p.name: ["This field is required."]})
             elif p.tp is Any:
                 v = raw
+            elif (fast := _FAST.get(p.tp)) is not None and fast(raw):
+                v = raw  # exact-type fast path: skips msgspec for the common scalars
             else:
                 try:
                     v = msgspec.convert(raw, p.tp, strict=True)
@@ -186,6 +188,13 @@ async def resolve(plan: Plan, ctx: CallContext) -> dict[str, Any]:
         kwargs[p.name] = v
         ctx.values[p.name] = v
     return kwargs
+
+
+_FAST: dict[Any, Any] = {
+    str: lambda v: type(v) is str,
+    int: lambda v: type(v) is int,
+    bool: lambda v: type(v) is bool,
+}
 
 
 def _is_optional(tp: Any) -> bool:

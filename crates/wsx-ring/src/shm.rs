@@ -36,7 +36,12 @@ fn round_up_page(n: usize) -> usize {
 #[cfg(target_os = "linux")]
 fn create_fd() -> io::Result<OwnedFd> {
     // SAFETY: the name is a valid NUL-terminated string.
-    let fd = unsafe { libc::memfd_create(c"wsx-ring".as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
+    let fd = unsafe {
+        libc::memfd_create(
+            c"wsx-ring".as_ptr(),
+            libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+        )
+    };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -96,7 +101,10 @@ fn check_sealed(fd: &OwnedFd) -> io::Result<()> {
     let seals = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GET_SEALS) };
     let need = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW;
     if seals < 0 || seals & need != need {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "shared region is not sealed against resizing"));
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "shared region is not sealed against resizing",
+        ));
     }
     Ok(())
 }
@@ -134,7 +142,10 @@ impl Shm {
             st.st_size as usize
         };
         if size < len {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "shared region is smaller than expected"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "shared region is smaller than expected",
+            ));
         }
         check_sealed(&fd)?;
         Self::map(fd, len)
@@ -155,8 +166,8 @@ impl Shm {
         if p == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
-        let ptr = NonNull::new(p.cast::<u8>())
-            .ok_or_else(|| io::Error::other("mmap returned null"))?;
+        let ptr =
+            NonNull::new(p.cast::<u8>()).ok_or_else(|| io::Error::other("mmap returned null"))?;
         Ok(Self { ptr, len, fd })
     }
 

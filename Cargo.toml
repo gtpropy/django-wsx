@@ -1,11 +1,11 @@
 [workspace]
 resolver = "2"
-members = ["crates/wsx-ring", "crates/wsx-core", "crates/wsx-gateway", "crates/wsx-py"]
+members = ["crates/wsx-ring", "crates/wsx-core", "crates/wsx-gateway", "crates/wsx-py", "crates/wsx-bench"]
 default-members = ["crates/wsx-ring", "crates/wsx-core", "crates/wsx-gateway"]
 
 [workspace.package]
 edition = "2021"
-license = "MIT"
+license = "Apache-2.0"
 rust-version = "1.80"
 
 [profile.release]

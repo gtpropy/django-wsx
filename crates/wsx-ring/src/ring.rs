@@ -167,7 +167,12 @@ impl Parts {
         }
         let fd = shm.fd().try_clone_to_owned()?;
         let (d, sp) = (Doorbell::new()?, Doorbell::new()?);
-        Ok(Parts { capacity, shm: fd, data_bell: d.try_clone_ends()?, space_bell: sp.try_clone_ends()? })
+        Ok(Parts {
+            capacity,
+            shm: fd,
+            data_bell: d.try_clone_ends()?,
+            space_bell: sp.try_clone_ends()?,
+        })
     }
 
     /// Duplicate every descriptor (to hand one copy to a peer process).
@@ -176,13 +181,22 @@ impl Parts {
             capacity: self.capacity,
             shm: self.shm.try_clone()?,
             data_bell: (self.data_bell.0.try_clone()?, self.data_bell.1.try_clone()?),
-            space_bell: (self.space_bell.0.try_clone()?, self.space_bell.1.try_clone()?),
+            space_bell: (
+                self.space_bell.0.try_clone()?,
+                self.space_bell.1.try_clone()?,
+            ),
         })
     }
 
     /// The five descriptors in wire order: shm, data r/w, space r/w.
     pub fn into_fds(self) -> [OwnedFd; 5] {
-        [self.shm, self.data_bell.0, self.data_bell.1, self.space_bell.0, self.space_bell.1]
+        [
+            self.shm,
+            self.data_bell.0,
+            self.data_bell.1,
+            self.space_bell.0,
+            self.space_bell.1,
+        ]
     }
 
     /// Adopt raw descriptors (e.g. received by Python's `socket.recv_fds`).
@@ -198,14 +212,22 @@ impl Parts {
 
     pub fn from_fds(fds: [OwnedFd; 5], capacity: usize) -> Parts {
         let [shm, dr, dw, sr, sw] = fds;
-        Parts { capacity, shm, data_bell: (dr, dw), space_bell: (sr, sw) }
+        Parts {
+            capacity,
+            shm,
+            data_bell: (dr, dw),
+            space_bell: (sr, sw),
+        }
     }
 }
 
 fn attach(parts: Parts) -> io::Result<Arc<Shared>> {
     let cap = parts.capacity;
     if !cap.is_power_of_two() || cap < 1024 || cap > (u32::MAX as usize) {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad ring capacity"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "bad ring capacity",
+        ));
     }
     let shm = Shm::from_fd(parts.shm, DATA_OFF + cap)?;
     // SAFETY: from_fd verified the region is at least DATA_OFF + cap bytes.
@@ -218,7 +240,10 @@ fn attach(parts: Parts) -> io::Result<Arc<Shared>> {
         )
     };
     if magic != MAGIC || version != VERSION || hdr_cap as usize != cap {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "not a wsx ring (bad header)"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a wsx ring (bad header)",
+        ));
     }
     Ok(Arc::new(Shared {
         shm,
@@ -232,8 +257,15 @@ fn attach(parts: Parts) -> io::Result<Arc<Shared>> {
 /// Attach the writing end.
 pub fn producer(parts: Parts) -> io::Result<Producer> {
     let s = attach(parts)?;
-    let (head, tail) = (s.head().load(Ordering::Acquire), s.tail().load(Ordering::Acquire));
-    Ok(Producer { s, head, cached_tail: tail })
+    let (head, tail) = (
+        s.head().load(Ordering::Acquire),
+        s.tail().load(Ordering::Acquire),
+    );
+    Ok(Producer {
+        s,
+        head,
+        cached_tail: tail,
+    })
 }
 
 /// Attach the reading end.
@@ -341,7 +373,11 @@ impl Producer {
     /// Start a batch. Records pushed through it become visible together on commit/drop.
     pub fn batch(&mut self) -> Batch<'_> {
         let head = self.head;
-        Batch { p: self, head, dirty: false }
+        Batch {
+            p: self,
+            head,
+            dirty: false,
+        }
     }
 
     /// Push a single record and publish it immediately.
@@ -543,7 +579,8 @@ impl Consumer {
             let len = u32::from_ne_bytes([h[0], h[1], h[2], h[3]]) as usize;
             let kind = h[4];
             let flags = h[5];
-            let conn_id = u64::from_ne_bytes([h[8], h[9], h[10], h[11], h[12], h[13], h[14], h[15]]);
+            let conn_id =
+                u64::from_ne_bytes([h[8], h[9], h[10], h[11], h[12], h[13], h[14], h[15]]);
             if h[6] != 0 || h[7] != 0 {
                 err = Some(Corrupt("reserved bytes set"));
                 break;
@@ -571,7 +608,12 @@ impl Consumer {
             // SAFETY: bounds validated above; the producer cannot touch these
             // bytes until we advance `tail`.
             let payload = unsafe { std::slice::from_raw_parts(s.data().add(pos + REC_HDR), len) };
-            f(Frame { kind, flags, conn_id, payload });
+            f(Frame {
+                kind,
+                flags,
+                conn_id,
+                payload,
+            });
             tail += step as u64;
             n += 1;
         }
@@ -657,7 +699,10 @@ mod tests {
 
     fn collect(c: &mut Consumer) -> Vec<(u8, u64, Vec<u8>)> {
         let mut out = Vec::new();
-        c.drain(usize::MAX, |f| out.push((f.kind, f.conn_id, f.payload.to_vec()))).unwrap();
+        c.drain(usize::MAX, |f| {
+            out.push((f.kind, f.conn_id, f.payload.to_vec()))
+        })
+        .unwrap();
         out
     }
 
@@ -719,7 +764,10 @@ mod tests {
     #[test]
     fn rejects_oversized_and_reserved() {
         let (mut p, _c) = channel(1024).unwrap();
-        assert_eq!(p.push(1, 0, &vec![0u8; 1024 / 4 + 1]), Err(PushError::TooLarge));
+        assert_eq!(
+            p.push(1, 0, &vec![0u8; 1024 / 4 + 1]),
+            Err(PushError::TooLarge)
+        );
         assert_eq!(p.push(KIND_PAD, 0, b""), Err(PushError::ReservedKind));
     }
 
@@ -742,7 +790,10 @@ mod tests {
     fn corrupt_head_beyond_capacity_is_detected() {
         let (p, mut c) = channel(1024).unwrap();
         p.s.head().store(10_000, Ordering::Release);
-        assert_eq!(c.drain(usize::MAX, |_| {}), Err(Corrupt("head/tail out of range")));
+        assert_eq!(
+            c.drain(usize::MAX, |_| {}),
+            Err(Corrupt("head/tail out of range"))
+        );
     }
 
     #[test]

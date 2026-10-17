@@ -241,9 +241,19 @@ fn main() {
     for size in [64usize, 1024] {
         for batch in [1usize, 64] {
             let r = tput_ring(total, size, batch);
-            report_tput(&format!("ring  {size:>4} B, batch {batch:>2}"), total, size, r);
+            report_tput(
+                &format!("ring  {size:>4} B, batch {batch:>2}"),
+                total,
+                size,
+                r,
+            );
             let u = tput_uds(total, size, batch);
-            report_tput(&format!("uds   {size:>4} B, batch {batch:>2}"), total, size, u);
+            report_tput(
+                &format!("uds   {size:>4} B, batch {batch:>2}"),
+                total,
+                size,
+                u,
+            );
         }
     }
 }

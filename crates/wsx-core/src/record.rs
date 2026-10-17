@@ -73,7 +73,10 @@ pub struct Decoder {
 
 impl Decoder {
     pub fn new(max_payload: usize) -> Self {
-        Self { buf: BytesMut::with_capacity(8192), max_payload }
+        Self {
+            buf: BytesMut::with_capacity(8192),
+            max_payload,
+        }
     }
 
     /// Buffer to read into (`AsyncReadExt::read_buf`).
@@ -106,7 +109,12 @@ impl Decoder {
         }
         self.buf.advance(HDR);
         let payload = self.buf.split_to(len).freeze();
-        Ok(Some(Record { kind, flags, conn, payload }))
+        Ok(Some(Record {
+            kind,
+            flags,
+            conn,
+            payload,
+        }))
     }
 }
 
@@ -226,7 +234,8 @@ mod tests {
     #[test]
     fn rejects_oversize_and_reserved() {
         let mut d = Decoder::new(10);
-        d.buffer().extend_from_slice(&encode(kind::FRAME, 0, 1, &[0u8; 11]));
+        d.buffer()
+            .extend_from_slice(&encode(kind::FRAME, 0, 1, &[0u8; 11]));
         assert_eq!(d.next_record(), Err(LinkError::PayloadTooLarge));
         let mut d = Decoder::new(10);
         let mut bad = encode(kind::FRAME, 0, 1, b"x").to_vec();
