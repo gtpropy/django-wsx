@@ -50,11 +50,11 @@ def rust_ring():
     return partial(RustGateway, transport="ring")
 
 
-@pytest.fixture(params=["memory", "django"])
+@pytest.fixture(params=["memory", "django", "sqlalchemy"])
 def world(request):
-    from worlds import DjangoWorld, MemoryWorld
+    from worlds import DjangoWorld, MemoryWorld, SqlaWorld
 
-    w = MemoryWorld() if request.param == "memory" else DjangoWorld()
+    w = {"memory": MemoryWorld, "django": DjangoWorld, "sqlalchemy": SqlaWorld}[request.param]()
     yield w
     w.close()
 

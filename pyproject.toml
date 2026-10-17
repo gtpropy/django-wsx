@@ -26,8 +26,10 @@ dependencies = ["msgspec>=0.18"]
 
 [project.optional-dependencies]
 django = ["Django>=4.2"]
+sqlalchemy = ["SQLAlchemy[asyncio]>=2.0"]
+client = ["websockets>=12"]
 server = ["uvicorn>=0.30"]
-dev = ["pytest>=8", "pytest-asyncio>=0.24", "hypothesis>=6", "ruff>=0.5", "uvicorn>=0.30", "websockets>=12", "Django>=4.2"]
+dev = ["pytest>=8", "pytest-asyncio>=0.24", "hypothesis>=6", "ruff>=0.5", "uvicorn>=0.30", "websockets>=12", "Django>=4.2", "SQLAlchemy[asyncio]>=2.0", "aiosqlite"]
 
 [project.urls]
 Homepage = "https://github.com/YOUR_GITHUB/django-wsx"

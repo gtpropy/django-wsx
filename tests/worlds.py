@@ -86,3 +86,37 @@ class DjangoWorld:
 
     def close(self):
         pass
+
+
+class SqlaWorld:
+    kind = "sqlalchemy"
+
+    def __init__(self):
+        import sqla_chat as m
+        import sqlalchemy as sa
+        from sqlalchemy.orm import Session
+
+        self.path = os.path.join(tempfile.mkdtemp(prefix="wsxsa"), "db.sqlite3")
+        sync = sa.create_engine(f"sqlite:///{self.path}")
+        m.Base.metadata.create_all(sync)
+        with Session(sync, expire_on_commit=False) as s:
+            self.alice, self.bob, self.root = (
+                m.Account(username="alice"), m.Account(username="bob"), m.Account(username="root", is_staff=True)
+            )
+            s.add_all([self.alice, self.bob, self.root])
+            s.commit()
+            s.expunge_all()
+        sync.dispose()
+
+    def make(self, **kw) -> WSX:
+        import sqla_chat as m
+        from sqlalchemy.pool import NullPool
+        from wsx.contrib.sqla import SQLAlchemyBackend
+
+        backend = SQLAlchemyBackend(f"sqlite+aiosqlite:///{self.path}", poolclass=NullPool)
+        app = WSX(db=backend, secret="test-secret", auth=[StaticTokenAuth({"t-alice": self.alice})], **kw)
+        app.include(m.Rooms, m.Messages)
+        return app
+
+    def close(self):
+        pass

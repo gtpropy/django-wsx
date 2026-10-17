@@ -21,6 +21,12 @@ def build(world):
 
         def scope_for(user):
             return lambda r: (not r.private) or (r.owner and r.owner.id == user.id)
+    elif world.kind == "sqlalchemy":
+        from sqla_chat import Room
+        from sqlalchemy import or_
+
+        def scope_for(user):
+            return or_(Room.private.is_(False), Room.owner_id == user.pk)
     else:
         from django.db.models import Q
         from django_chat.models import Room

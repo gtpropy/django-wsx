@@ -66,12 +66,15 @@ def is_model_instance(v: Any) -> bool:
     """Dataclass (MemoryBackend) or Django model instance, without importing Django."""
     if isinstance(v, type):
         return False
-    return dataclasses.is_dataclass(v) or hasattr(type(v), "_meta")
+    return dataclasses.is_dataclass(v) or hasattr(type(v), "_meta") or hasattr(type(v), "__mapper__")
 
 
 def pk_of(obj: Any, pk_name: str = "id") -> Any:
     if hasattr(type(obj), "_meta"):  # Django: the pk attribute is always `pk`
         return obj.pk
+    mapper = getattr(type(obj), "__mapper__", None)  # SQLAlchemy: whatever the primary key column is called
+    if mapper is not None:
+        return getattr(obj, mapper.primary_key[0].key)
     return getattr(obj, pk_name, None) if not isinstance(obj, dict) else obj.get(pk_name)
 
 
