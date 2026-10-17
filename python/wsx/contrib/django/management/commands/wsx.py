@@ -28,6 +28,16 @@ class Command(BaseCommand):
         parser.add_argument("--compress-level", type=int, choices=range(1, 10), metavar="1..9", help="deflate level (default 1)")
 
     def handle(self, *args: object, **o: object) -> None:
+        import os
+
+        from django.conf import settings
+
+        # settings.WSX["LINK_TOKEN"/"GATEWAY_SOCKET"] are what Django views publish with; the gateway must agree.
+        cfg = getattr(settings, "WSX", None) or {}
+        if cfg.get("LINK_TOKEN"):
+            os.environ.setdefault("WSX_LINK_TOKEN", cfg["LINK_TOKEN"])
+        if not o["socket"] and cfg.get("GATEWAY_SOCKET"):
+            o["socket"] = cfg["GATEWAY_SOCKET"]
         ns = argparse.Namespace(
             app="wsx.contrib.django:build", host=o["host"], port=o["port"], workers=o["workers"], threads=o["threads"],
             transport=o["transport"], gateway=o["gateway"], gateway_arg=None, socket=o["socket"],

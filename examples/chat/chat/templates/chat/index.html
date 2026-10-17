@@ -1,0 +1,306 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>wsx chat</title>
+<style>
+  :root { --bg:#f6f7f9; --panel:#fff; --ink:#1c1f24; --mute:#6b7380; --line:#e3e6ea; --accent:#2f6fed; --mine:#e8f0ff; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#14161a; --panel:#1c1f24; --ink:#e8eaed; --mute:#9aa3b0; --line:#2b3037; --accent:#6c9bff; --mine:#22324f; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.4 system-ui, sans-serif; height:100vh; display:flex; flex-direction:column; }
+  header { display:flex; align-items:center; gap:12px; padding:10px 16px; background:var(--panel); border-bottom:1px solid var(--line); }
+  header h1 { font-size:16px; margin:0; flex:1; }
+  #status { font-size:12px; color:var(--mute); }
+  #status.on::before { content:"● "; color:#2ea043; } #status.off::before { content:"● "; color:#d29922; }
+  button { font:inherit; padding:6px 12px; border:1px solid var(--line); border-radius:6px; background:var(--panel); color:var(--ink); cursor:pointer; }
+  button.primary { background:var(--accent); color:#fff; border-color:var(--accent); }
+  input[type=text], input[type=password] { font:inherit; padding:8px 10px; border:1px solid var(--line); border-radius:6px; background:var(--panel); color:var(--ink); width:100%; }
+  #auth { margin:10vh auto; width:min(360px, calc(100% - 32px)); background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:20px; display:grid; gap:10px; }
+  #auth .row { display:flex; gap:8px; } #auth .row button { flex:1; }
+  .err { color:#d1242f; font-size:13px; min-height:1.2em; }
+  #chat { flex:1; display:flex; min-height:0; }
+  aside { width:260px; border-right:1px solid var(--line); background:var(--panel); display:flex; flex-direction:column; min-height:0; }
+  #rooms { flex:1; overflow:auto; margin:0; padding:6px; list-style:none; }
+  #rooms li { padding:8px 10px; border-radius:6px; cursor:pointer; display:flex; justify-content:space-between; gap:8px; }
+  #rooms li:hover { background:var(--bg); } #rooms li.sel { background:var(--mine); }
+  #rooms small { color:var(--mute); white-space:nowrap; }
+  #newroom { display:grid; gap:6px; padding:10px; border-top:1px solid var(--line); }
+  #newroom label { font-size:13px; color:var(--mute); }
+  main { flex:1; display:flex; flex-direction:column; min-width:0; }
+  #title { padding:10px 16px; border-bottom:1px solid var(--line); background:var(--panel); font-weight:600; }
+  #log { flex:1; overflow:auto; padding:12px 16px; display:flex; flex-direction:column; gap:6px; }
+  .msg { max-width:min(640px, 90%); padding:7px 11px; border-radius:10px; background:var(--panel); border:1px solid var(--line); overflow-wrap:anywhere; }
+  .msg.mine { align-self:flex-end; background:var(--mine); }
+  .msg .who { font-size:12px; color:var(--mute); } .msg .x { cursor:pointer; color:var(--mute); margin-left:8px; }
+  .hint { color:var(--mute); text-align:center; margin:auto; }
+  #typing { height:20px; padding:0 16px; font-size:12px; color:var(--mute); }
+  #send { display:flex; gap:8px; padding:10px 16px; background:var(--panel); border-top:1px solid var(--line); }
+  [hidden] { display:none !important; }
+  @media (max-width: 640px) { aside { width:120px; } #newroom { display:none; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>wsx chat</h1>
+  <span id="status" class="off">offline</span>
+  <span id="me"></span>
+  <button id="logout" hidden>Log out</button>
+</header>
+
+<form id="auth" hidden>
+  <strong>Sign in or create an account</strong>
+  <input type="text" id="u" placeholder="name" autocomplete="username" required>
+  <input type="password" id="p" placeholder="password" autocomplete="current-password" required>
+  <div class="err" id="autherr"></div>
+  <div class="row"><button class="primary" data-act="login">Log in</button><button data-act="register">Register</button></div>
+</form>
+
+<div id="chat" hidden>
+  <aside>
+    <ul id="rooms"></ul>
+    <form id="newroom">
+      <input type="text" id="rname" placeholder="new room name" maxlength="50" required>
+      <label><input type="checkbox" id="rprivate"> private</label>
+      <button>Create room</button>
+    </form>
+  </aside>
+  <main>
+    <div id="title">Pick a room</div>
+    <div id="log"><div class="hint">Rooms update live. Click one to join it.</div></div>
+    <div id="typing"></div>
+    <form id="send" hidden>
+      <input type="text" id="text" placeholder="Message" autocomplete="off" maxlength="2000">
+      <button class="primary">Send</button>
+    </form>
+  </main>
+</div>
+
+<script>
+"use strict";
+const WSX_URL = "{{ wsx_url|escapejs }}";
+const $ = (id) => document.getElementById(id);
+const csrf = () => (document.cookie.match(/csrftoken=([^;]+)/) || [])[1] || "";
+
+// ------------------------------------------------------------------ HTTP (Django REST Framework)
+async function api(path, body) {
+  const r = await fetch("/api/" + path, {
+    method: body === undefined ? "GET" : "POST",
+    headers: { "Content-Type": "application/json", "X-CSRFToken": csrf() },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const data = r.status === 204 ? null : await r.json();
+  if (!r.ok) throw new Error(Object.values(data).flat().join(" ") || r.statusText);
+  return data;
+}
+
+// ------------------------------------------------------------------ WebSocket (wsx JSON-RPC)
+let ws = null, nextId = 1, pending = new Map(), retry = 0, wantOpen = false;
+const handlers = {};                       // event name -> function(event frame)
+const on = (name, fn) => (handlers[name] = fn);
+
+function connect() {
+  wantOpen = true;
+  ws = new WebSocket(WSX_URL);
+  ws.onopen = async () => { retry = 0; setStatus(true); await onReady(); };
+  ws.onmessage = (m) => {
+    const f = JSON.parse(m.data);
+    if (f.event) return handlers[f.event]?.(f);
+    const p = pending.get(f.id);
+    if (!p) return;
+    pending.delete(f.id);
+    f.error ? p.reject(Object.assign(new Error(f.error.message), f.error)) : p.resolve(f.result);
+  };
+  ws.onclose = () => {
+    setStatus(false);
+    for (const p of pending.values()) p.reject(new Error("connection lost"));
+    pending.clear();
+    if (wantOpen) setTimeout(connect, Math.min(500 * 2 ** retry++, 8000));
+  };
+}
+function rpc(method, params = {}, extra = {}) {
+  return new Promise((resolve, reject) => {
+    const id = nextId++;
+    pending.set(id, { resolve, reject });
+    ws.send(JSON.stringify({ id, method, params, ...extra }));
+  });
+}
+function setStatus(up) { $("status").className = up ? "on" : "off"; $("status").textContent = up ? "live" : "reconnecting…"; }
+
+// ------------------------------------------------------------------ rooms (a live query: the server pushes diffs)
+const rooms = new Map();                   // pk -> room
+let roomOrder = [], current = null, me = null;
+
+function renderRooms() {
+  const ul = $("rooms");
+  ul.replaceChildren(...roomOrder.map((pk) => rooms.get(pk)).filter(Boolean).map((r) => {
+    const li = document.createElement("li");
+    li.className = current === r.id ? "sel" : "";
+    const name = document.createElement("span");
+    name.textContent = (r.private ? "🔒 " : "# ") + r.name;
+    const meta = document.createElement("small");
+    meta.textContent = `${r.member_count} member${r.member_count === 1 ? "" : "s"}` + (r.online ? ` · ${r.online} online` : "");
+    li.append(name, meta);
+    li.onclick = () => openRoom(r.id);
+    return li;
+  }));
+}
+on("rooms.diff", ({ data }) => {
+  for (const { pk, item } of [...(data.added || []), ...(data.updated || [])]) rooms.set(pk, item);
+  for (const pk of data.removed || []) rooms.delete(pk);
+  roomOrder = data.order;
+  if (current !== null && !rooms.has(current)) leaveView();
+  renderRooms();
+});
+on("rooms.closed", () => subscribeRooms());
+
+async function subscribeRooms() {
+  const snap = await rpc("rooms.query", { order: "-id", limit: 100 });
+  rooms.clear();
+  snap.items.forEach((r) => rooms.set(r.id, r));
+  roomOrder = snap.order;
+  renderRooms();
+}
+
+// ------------------------------------------------------------------ messages
+const shown = new Map();                   // message id -> element
+let typingTimers = new Map(), lastTypingSent = 0, oldest = null;
+
+function messageEl(m) {
+  const d = document.createElement("div");
+  d.className = "msg" + (m.author.name === me ? " mine" : "");
+  const who = document.createElement("div");
+  who.className = "who";
+  who.textContent = `${m.author.name} · ${new Date(m.created).toLocaleTimeString()}${m.edited ? " (edited)" : ""}`;
+  if (m.author.name === me) {
+    const x = document.createElement("span");
+    x.className = "x"; x.textContent = "✕"; x.title = "delete";
+    x.onclick = () => rpc("messages.delete", { room: current, pk: m.id }).catch(alert);
+    who.append(x);
+  }
+  const text = document.createElement("div");
+  text.textContent = m.text;                           // textContent: user text is never parsed as HTML
+  d.append(who, text);
+  return d;
+}
+function addMessage(m, { prepend = false } = {}) {
+  if (shown.has(m.id)) { shown.get(m.id).replaceWith(shown.set(m.id, messageEl(m)).get(m.id)); return; }
+  const el = messageEl(m);
+  shown.set(m.id, el);
+  const log = $("log");
+  const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+  prepend ? log.prepend(el) : log.append(el);
+  if (!prepend && (atBottom || m.author.name === me)) log.scrollTop = log.scrollHeight;
+}
+on("messages.created", ({ topic, data }) => { if (topic === `room:${current}`) addMessage(data); });
+on("messages.updated", ({ topic, data }) => { if (topic === `room:${current}`) addMessage(data); });
+on("messages.deleted", ({ topic, data }) => { if (topic === `room:${current}`) { shown.get(data.id)?.remove(); shown.delete(data.id); } });
+on("messages.typing", ({ topic, data }) => {
+  if (topic !== `room:${current}`) return;
+  clearTimeout(typingTimers.get(data.user));
+  typingTimers.set(data.user, setTimeout(() => { typingTimers.delete(data.user); renderTyping(); }, 3000));
+  typingNames.set(data.user, data.name); renderTyping();
+});
+const typingNames = new Map();
+function renderTyping() {
+  const names = [...typingTimers.keys()].map((k) => typingNames.get(k));
+  $("typing").textContent = names.length ? `${names.join(", ")} ${names.length > 1 ? "are" : "is"} typing…` : "";
+}
+
+function leaveView() {
+  current = null; shown.clear(); typingTimers.clear();
+  $("log").replaceChildren(Object.assign(document.createElement("div"), { className: "hint", textContent: "Pick a room" }));
+  $("title").textContent = "Pick a room"; $("send").hidden = true; renderTyping();
+}
+async function openRoom(id) {
+  if (current !== null && current !== id) rpc("messages.unwatch", { room: current }).catch(() => {});
+  current = id; shown.clear(); typingTimers.clear(); renderRooms(); renderTyping();
+  const room = rooms.get(id);
+  $("title").textContent = (room.private ? "🔒 " : "# ") + room.name;
+  $("log").replaceChildren();
+  try {
+    await rpc("rooms.join", { room: id });               // idempotent: being a member is what allows posting
+    await rpc("messages.watch", { room: id });           // from here on new messages arrive as events
+    const page = await rpc("messages.list", { room: id, limit: 50 });
+    if (current !== id) return;
+    [...page.items].reverse().forEach((m) => addMessage(m));
+    oldest = page.next;
+    if (oldest) {
+      const more = Object.assign(document.createElement("button"), { textContent: "Load older" });
+      more.onclick = async () => {
+        const older = await rpc("messages.list", { room: id, limit: 50, cursor: oldest });
+        older.items.forEach((m) => addMessage(m, { prepend: true }));
+        oldest = older.next;
+        if (!oldest) more.remove(); else $("log").prepend(more);
+      };
+      $("log").prepend(more);
+    }
+    $("send").hidden = false; $("text").focus();
+    $("log").scrollTop = $("log").scrollHeight;
+  } catch (e) { $("log").textContent = e.message; }
+}
+
+$("send").onsubmit = async (e) => {
+  e.preventDefault();
+  const text = $("text").value;
+  if (!text.trim()) return;
+  $("text").value = "";
+  try {
+    // `key` makes the call idempotent: a retry after a dropped connection cannot post twice.
+    await rpc("messages.create", { room: current, text }, { key: crypto.randomUUID() });
+  } catch (err) { alert(err.data?.fields?.text?.join(" ") || err.message); $("text").value = text; }
+};
+$("text").oninput = () => {
+  if (current !== null && Date.now() - lastTypingSent > 2000) {
+    lastTypingSent = Date.now();
+    rpc("messages.typing", { room: current }).catch(() => {});
+  }
+};
+$("newroom").onsubmit = async (e) => {
+  e.preventDefault();
+  try {
+    const room = await rpc("rooms.create", { name: $("rname").value, private: $("rprivate").checked });
+    $("rname").value = ""; $("rprivate").checked = false;
+    await openRoom(room.id);
+  } catch (err) { alert(err.data?.fields ? JSON.stringify(err.data.fields) : err.message); }
+};
+
+// ------------------------------------------------------------------ session
+async function onReady() {
+  const keep = current;
+  current = null;
+  await subscribeRooms();
+  if (keep !== null && rooms.has(keep)) await openRoom(keep);   // after a reconnect, pick up where we were
+}
+function showApp(username) {
+  me = username;
+  $("me").textContent = username; $("logout").hidden = false;
+  $("auth").hidden = true; $("chat").hidden = false;
+  connect();
+}
+function showAuth() {
+  wantOpen = false; ws?.close();
+  me = null; current = null; rooms.clear(); roomOrder = [];
+  $("me").textContent = ""; $("logout").hidden = true; $("chat").hidden = true; $("auth").hidden = false;
+  $("status").className = "off"; $("status").textContent = "offline";
+}
+$("auth").onsubmit = (e) => e.preventDefault();
+document.querySelectorAll("#auth button").forEach((b) => (b.onclick = async () => {
+  $("autherr").textContent = "";
+  try {
+    const r = await api(b.dataset.act, { username: $("u").value, password: $("p").value });
+    $("p").value = "";
+    showApp(r.username);
+  } catch (err) { $("autherr").textContent = err.message; }
+}));
+$("logout").onclick = async () => { await api("logout", {}); showAuth(); };
+
+(async () => {
+  const who = await api("me");
+  who.username ? showApp(who.username) : showAuth();
+})();
+</script>
+</body>
+</html>

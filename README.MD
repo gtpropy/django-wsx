@@ -127,6 +127,12 @@ Discussed in the design, absent from the code (so please do not rely on them):
 
 * Linux-only hardening (memfd sealing) was written on macOS and is untested on Linux.
 
+## Example app
+
+[examples/chat](examples/chat): a complete chat app with Django REST Framework for the HTTP API and wsx for the
+realtime half (shared session cookie, shared rules, live room list, presence, typing). Covered by
+`tests/test_example_chat.py`.
+
 ## Develop
 
 ```bash

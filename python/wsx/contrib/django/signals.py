@@ -13,10 +13,11 @@ import threading
 from typing import Any
 
 from django.db import transaction
-from django.db.models.signals import post_delete, post_save
+from django.db.models.signals import m2m_changed, post_delete, post_save
 
 from ... import publisher
 from ...db import cursor_val
+from ...livequery import notification_topic
 from ...serializers import get_path
 
 log = logging.getLogger("wsx.signals")
@@ -68,6 +69,7 @@ def install(app: Any, *, publish: Any = None) -> int:
                 def go() -> None:
                     try:
                         send(topic, name, payload)
+                        send(notification_topic(cls.name), "changed", {}, log=False)  # live queries re-run
                     except Exception:
                         log.exception("could not publish %s to the gateway", name)
 
@@ -79,4 +81,22 @@ def install(app: Any, *, publish: Any = None) -> int:
         post_save.connect(make("save"), sender=model, weak=False, dispatch_uid=uid + ":save")
         post_delete.connect(make("delete"), sender=model, weak=False, dispatch_uid=uid + ":delete")
         connected += 1
+
+        # Membership changes (`room.members.add(...)`) change annotations and scopes, so live queries must re-run.
+        # There is no row event to project for them, only the notification.
+        def m2m(sender: Any, action: str, cls: Any = cls, **kw: Any) -> None:
+            if action not in ("post_add", "post_remove", "post_clear") or getattr(inside_wsx_write, "active", False):
+                return
+
+            def go() -> None:
+                try:
+                    send(notification_topic(cls.name), "changed", {}, log=False)
+                except Exception:
+                    log.exception("could not notify live queries of %s", cls.__name__)
+
+            transaction.on_commit(go)
+
+        for field in model._meta.many_to_many:
+            m2m_changed.connect(m2m, sender=field.remote_field.through, weak=False,
+                                dispatch_uid=f"wsx-live-{cls.__module__}.{cls.__qualname__}:m2m:{field.name}")
     return connected
