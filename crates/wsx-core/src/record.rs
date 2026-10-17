@@ -26,6 +26,10 @@ pub mod kind {
     pub const AUTHED: u8 = 0x15;
     pub const QUERY: u8 = 0x16;
     pub const HELLO: u8 = 0x1E;
+    // gateway <-> gateway (cluster)
+    pub const PEER_HELLO: u8 = 0x40;
+    pub const PEER_PUBLISH: u8 = 0x41;
+    pub const PEER_EVENT: u8 = 0x42;
     pub const PING: u8 = 0x1F;
 }
 
@@ -183,6 +187,76 @@ pub mod payload {
         })
     }
 
+    /// A publish forwarded to the topic's home node. `exclude` is a connection on the *origin* node.
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct PeerPublish {
+        pub origin: u16,
+        pub publish: Publish,
+    }
+
+    pub fn encode_peer_publish(p: &PeerPublish) -> Vec<u8> {
+        let mut v = p.origin.to_ne_bytes().to_vec();
+        v.extend(encode_publish(&p.publish));
+        v
+    }
+
+    pub fn decode_peer_publish(b: &Bytes) -> Option<PeerPublish> {
+        if b.len() < 2 {
+            return None;
+        }
+        let origin = u16::from_ne_bytes([b[0], b[1]]);
+        Some(PeerPublish {
+            origin,
+            publish: decode_publish(&b.slice(2..))?,
+        })
+    }
+
+    /// An event the home node has sequenced and rendered; every node delivers it to its local subscribers.
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct PeerEvent {
+        /// `(node, conn)` that must not receive it (the publisher), if any.
+        pub exclude: Option<(u16, u64)>,
+        pub seq: u64,
+        pub log: bool,
+        pub topic: String,
+        pub frame: Bytes,
+    }
+
+    pub fn encode_peer_event(e: &PeerEvent) -> Vec<u8> {
+        let mut v = Vec::with_capacity(24 + e.topic.len() + e.frame.len());
+        v.push(u8::from(e.log) | if e.exclude.is_some() { 2 } else { 0 });
+        let (n, c) = e.exclude.unwrap_or((0, 0));
+        v.extend_from_slice(&n.to_ne_bytes());
+        v.extend_from_slice(&c.to_ne_bytes());
+        v.extend_from_slice(&e.seq.to_ne_bytes());
+        v.extend_from_slice(&(e.topic.len() as u16).to_ne_bytes());
+        v.extend_from_slice(e.topic.as_bytes());
+        v.extend_from_slice(&e.frame);
+        v
+    }
+
+    pub fn decode_peer_event(b: &Bytes) -> Option<PeerEvent> {
+        const FIXED: usize = 1 + 2 + 8 + 8 + 2;
+        if b.len() < FIXED {
+            return None;
+        }
+        let flags = b[0];
+        let n = u16::from_ne_bytes(b[1..3].try_into().ok()?);
+        let c = u64::from_ne_bytes(b[3..11].try_into().ok()?);
+        let seq = u64::from_ne_bytes(b[11..19].try_into().ok()?);
+        let tl = u16::from_ne_bytes(b[19..21].try_into().ok()?) as usize;
+        let topic = std::str::from_utf8(b.get(FIXED..FIXED.checked_add(tl)?)?)
+            .ok()?
+            .to_owned();
+        Some(PeerEvent {
+            exclude: (flags & 2 != 0).then_some((n, c)),
+            seq,
+            log: flags & 1 != 0,
+            topic,
+            frame: b.slice(FIXED + tl..),
+        })
+    }
+
     /// `QUERY`: `u64 req_id, u8 what (0 = subscriber count, 1 = current seq), topic`.
     pub const Q_COUNT: u8 = 0;
     pub const Q_SEQ: u8 = 1;
@@ -271,6 +345,46 @@ mod tests {
             let _ = decode_publish(&enc.slice(..cut));
         }
         assert!(decode_publish(&Bytes::new()).is_none());
+    }
+
+    #[test]
+    fn peer_codecs_roundtrip_and_survive_truncation() {
+        let pp = PeerPublish {
+            origin: 3,
+            publish: Publish {
+                log: true,
+                exclude: Some(77),
+                topic: "room:9".into(),
+                event: "e".into(),
+                data: Bytes::from_static(b"{}"),
+            },
+        };
+        let enc = Bytes::from(encode_peer_publish(&pp));
+        assert_eq!(decode_peer_publish(&enc), Some(pp));
+        let ev = PeerEvent {
+            exclude: Some((2, 5)),
+            seq: 41,
+            log: true,
+            topic: "t".into(),
+            frame: Bytes::from_static(b"{\"a\":1}"),
+        };
+        let enc = Bytes::from(encode_peer_event(&ev));
+        assert_eq!(decode_peer_event(&enc), Some(ev));
+        let none = PeerEvent {
+            exclude: None,
+            seq: 0,
+            log: false,
+            topic: "".into(),
+            frame: Bytes::new(),
+        };
+        assert_eq!(
+            decode_peer_event(&Bytes::from(encode_peer_event(&none))),
+            Some(none)
+        );
+        for cut in 0..enc.len() {
+            let _ = decode_peer_event(&enc.slice(..cut)); // never panics
+            let _ = decode_peer_publish(&enc.slice(..cut));
+        }
     }
 
     #[test]

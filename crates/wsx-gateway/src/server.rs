@@ -46,6 +46,9 @@ pub async fn start(cfg: Config) -> std::io::Result<Handle> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&cfg.worker_socket, std::fs::Permissions::from_mode(0o600))?;
     }
+    if let Some(cc) = cfg.cluster.clone() {
+        crate::cluster::Cluster::start(cc, reg.clone()).await?;
+    }
     tokio::spawn(link::serve(ul, reg.clone(), cfg.clone()));
 
     let tl = TcpListener::bind(cfg.listen).await?;
@@ -179,7 +182,7 @@ fn msgpack_to_json(b: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(b.len() * 2);
     serde_transcode::transcode(&mut de, &mut serde_json::Serializer::new(&mut out)).ok()?;
     // reject trailing garbage: exactly one value per frame
-    if de.into_inner().len() != 0 {
+    if !de.into_inner().is_empty() {
         return None;
     }
     Some(out)

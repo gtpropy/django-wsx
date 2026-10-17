@@ -25,6 +25,7 @@ pub struct Config {
     pub max_conns: usize,
     pub max_conns_per_ip: usize,
     pub tls: Option<crate::tls::TlsSettings>,
+    pub cluster: Option<crate::cluster::ClusterConfig>,
 }
 
 impl Default for Config {
@@ -49,6 +50,7 @@ impl Default for Config {
             max_conns: 100_000,
             max_conns_per_ip: 0,
             tls: None,
+            cluster: None,
         }
     }
 }
@@ -72,7 +74,14 @@ wsx-gateway [options]
   --max-conns-per-ip N   connections per client address, 0=off (0)
   --tls-cert PATH        serve wss:// with this PEM certificate chain (SIGHUP reloads it)
   --tls-key PATH         the matching PEM private key
-  --tls-min-13           refuse TLS 1.2";
+  --tls-min-13           refuse TLS 1.2
+  --node N               this gateway's id in a cluster (0-based)
+  --cluster A0,A1,...    peer addresses indexed by node id; gateways then act as one
+  --cluster-listen ADDR  where peers connect (default: this node's entry in --cluster)
+  --cluster-token TOKEN  shared secret between gateways (or env WSX_CLUSTER_TOKEN)
+  --cluster-degrade M    local|drop when a topic's home node is down (local)
+  --cluster-cert/--cluster-key/--cluster-ca PATH   encrypt peer links (TLS) and verify peers against this CA
+  --cluster-name NAME    name peers' certificates must carry (wsx-cluster)";
 
 impl Config {
     pub fn from_args<I: IntoIterator<Item = String>>(args: I) -> Result<Config, String> {
@@ -81,6 +90,19 @@ impl Config {
             ..Config::default()
         };
         let (mut tls_cert, mut tls_key, mut tls_min13) = (None, None, false);
+        let (mut cl_cert, mut cl_key, mut cl_ca, mut cl_name) = (
+            None::<String>,
+            None::<String>,
+            None::<String>,
+            String::from("wsx-cluster"),
+        );
+        let (mut node, mut cluster_addrs, mut cluster_listen, mut cluster_token, mut degrade_local) = (
+            None::<u16>,
+            None::<Vec<String>>,
+            None::<SocketAddr>,
+            std::env::var("WSX_CLUSTER_TOKEN").ok(),
+            true,
+        );
         let mut it = args.into_iter();
         while let Some(a) = it.next() {
             let mut val = |name: &str| it.next().ok_or_else(|| format!("{name} needs a value"));
@@ -111,6 +133,33 @@ impl Config {
                 "--tls-cert" => tls_cert = Some(val(&a)?),
                 "--tls-key" => tls_key = Some(val(&a)?),
                 "--tls-min-13" => tls_min13 = true,
+                "--node" => node = Some(val(&a)?.parse().map_err(|e| format!("--node: {e}"))?),
+                "--cluster" => {
+                    cluster_addrs = Some(val(&a)?.split(',').map(|s| s.trim().to_owned()).collect())
+                }
+                "--cluster-listen" => {
+                    cluster_listen = Some(
+                        val(&a)?
+                            .parse()
+                            .map_err(|e| format!("--cluster-listen: {e}"))?,
+                    )
+                }
+                "--cluster-token" => cluster_token = Some(val(&a)?),
+                "--cluster-cert" => cl_cert = Some(val(&a)?),
+                "--cluster-key" => cl_key = Some(val(&a)?),
+                "--cluster-ca" => cl_ca = Some(val(&a)?),
+                "--cluster-name" => cl_name = val(&a)?,
+                "--cluster-degrade" => {
+                    degrade_local = match val(&a)?.as_str() {
+                        "local" => true,
+                        "drop" => false,
+                        other => {
+                            return Err(format!(
+                                "--cluster-degrade: expected local|drop, got {other}"
+                            ))
+                        }
+                    }
+                }
                 "--handshake-timeout" => c.handshake_timeout = secs(&val(&a)?)?,
                 "--max-conns" => {
                     c.max_conns = val(&a)?.parse().map_err(|e| format!("--max-conns: {e}"))?
@@ -134,6 +183,48 @@ impl Config {
             }
             (None, None) => {}
             _ => return Err("--tls-cert and --tls-key must be given together".into()),
+        }
+        match (node, cluster_addrs) {
+            (Some(node), Some(addrs)) => {
+                if addrs.len() < 2 || node as usize >= addrs.len() {
+                    return Err(
+                        "--cluster needs at least two addresses and --node must index into them"
+                            .into(),
+                    );
+                }
+                let token = cluster_token.unwrap_or_default();
+                if token.len() < 16 {
+                    return Err("a cluster token of at least 16 characters is required (--cluster-token or WSX_CLUSTER_TOKEN)".into());
+                }
+                let listen = match cluster_listen {
+                    Some(l) => l,
+                    None => addrs[node as usize].parse().map_err(|e| format!("--cluster entry {node} is not a socket address ({e}); pass --cluster-listen"))?,
+                };
+                let tls =
+                    match (cl_cert, cl_key, cl_ca) {
+                        (Some(cert), Some(key), Some(ca)) => Some(crate::cluster::ClusterTls {
+                            cert,
+                            key,
+                            ca,
+                            name: cl_name,
+                        }),
+                        (None, None, None) => None,
+                        _ => return Err(
+                            "--cluster-cert, --cluster-key and --cluster-ca must be given together"
+                                .into(),
+                        ),
+                    };
+                c.cluster = Some(crate::cluster::ClusterConfig {
+                    node,
+                    addrs,
+                    listen,
+                    token,
+                    degrade_local,
+                    tls,
+                });
+            }
+            (None, None) => {}
+            _ => return Err("--node and --cluster must be given together".into()),
         }
         if c.link_token.len() < 16 {
             return Err("a link token of at least 16 characters is required (--link-token or WSX_LINK_TOKEN)".into());

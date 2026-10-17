@@ -57,6 +57,30 @@ The record format is the same on both (docs/protocol.md, section 2).
   A worker is still a single asyncio thread (parallelism comes from processes); a threaded worker would need the
   per-app caches made thread-safe first.
 
+## Several gateways (multi-host)
+
+```
+ node 0 gateway ◀──────── events (sequenced by the topic's home node) ────────▶ node 1 gateway
+      │ workers + clients                                                           │ workers + clients
+```
+
+`wsx-gateway --node 0 --cluster hostA:7000,hostB:7000,hostC:7000 --cluster-token ...` (one process per host, same
+list everywhere) forms a full mesh and the gateways behave as one:
+
+* Each topic has a **home node** (FNV-1a hash of the topic name modulo the node count). The home assigns every
+  sequence number, so ordering and `seq` are consistent cluster-wide. A publish on another node is forwarded to the
+  home; the home delivers locally and broadcasts the finished frame.
+* Every node delivers to its own subscribers and records the frame, so `sys.resume` works on whichever node a client
+  reconnects to. Live-query listeners on every node are notified too.
+* A peer can only broadcast events for topics it is the home of; peers authenticate with a shared token, and links can
+  be encrypted and verified with `--cluster-cert/--cluster-key/--cluster-ca`.
+* If a topic's home node is unreachable, `--cluster-degrade local` (default) still delivers to local subscribers but
+  as unsequenced `seq: 0` events that are not recorded; `drop` discards them. Peers re-dial with backoff and the
+  mesh heals when the node returns. Clients on a node that missed events see a gap on `sys.resume` and refetch.
+
+Limits: events are sent to every peer (fine for small clusters, not for hundreds of nodes); presence counts
+(`online`) are per node; the node list is static, so adding a node means restarting the gateways with the new list.
+
 ## Failure behavior
 
 | Failure | Result |

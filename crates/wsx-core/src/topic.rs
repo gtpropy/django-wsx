@@ -31,6 +31,17 @@ impl TopicState {
         self.seq
     }
 
+    /// Adopt an event sequenced elsewhere (a cluster peer). Keeps `seq` monotonic and logs the frame.
+    pub fn observe(&mut self, seq: u64, frame: Bytes) {
+        if seq == 0 {
+            return;
+        }
+        if seq > self.seq {
+            self.seq = seq;
+        }
+        self.record(seq, frame);
+    }
+
     /// Remember an encoded frame for `sys.resume`.
     pub fn record(&mut self, seq: u64, frame: Bytes) {
         if self.cap == 0 || seq == 0 {
@@ -84,6 +95,23 @@ mod tests {
         assert_eq!(t.replay(4).unwrap(), vec![Bytes::from("f5")]);
         assert_eq!(t.replay(1), None); // seq 2 fell out of the buffer
         assert_eq!(t.replay(0), None);
+    }
+
+    #[test]
+    fn observed_remote_events_advance_seq_and_are_replayable() {
+        let mut t = TopicState::new(8);
+        for s in 1..=3 {
+            t.observe(s, Bytes::from(format!("f{s}")));
+        }
+        assert_eq!(t.seq(), 3);
+        assert_eq!(
+            t.replay(1).unwrap(),
+            vec![Bytes::from("f2"), Bytes::from("f3")]
+        );
+        t.observe(2, Bytes::from("late")); // an old/duplicate event never moves seq backwards
+        assert_eq!(t.seq(), 3);
+        t.observe(0, Bytes::from("ephemeral"));
+        assert_eq!(t.seq(), 3);
     }
 
     #[test]

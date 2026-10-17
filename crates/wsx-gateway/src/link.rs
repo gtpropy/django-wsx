@@ -237,7 +237,8 @@ async fn publisher(mut stream: UnixStream, mut dec: Decoder, reg: Arc<Registry>)
                             && p.event.len() <= MAX_EVENT
                             && frames::is_json_value(&p.data);
                         if ok {
-                            reg.publish(&p.topic, &p.event, &p.data, p.log, p.exclude);
+                            reg.publish_routed(&p.topic, &p.event, &p.data, p.log, p.exclude)
+                                .await;
                         }
                     }
                 }
@@ -509,7 +510,8 @@ async fn dispatch(rec: Record, reg: &Arc<Registry>, worker: &Arc<Worker>) {
                 );
                 return;
             }
-            reg.publish(&p.topic, &p.event, &p.data, p.log, p.exclude);
+            reg.publish_routed(&p.topic, &p.event, &p.data, p.log, p.exclude)
+                .await;
         }
         kind::SUBSCRIBE | kind::UNSUBSCRIBE if rec.conn == 0 => {
             // conn 0 means the worker itself is listening (live queries), not a client connection

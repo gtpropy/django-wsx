@@ -30,6 +30,10 @@ class Kind:
     QUERY = 0x16
     HELLO = 0x1E
     PING = 0x1F
+    # gateway <-> gateway (cluster)
+    PEER_HELLO = 0x40
+    PEER_PUBLISH = 0x41
+    PEER_EVENT = 0x42
 
 
 class LinkError(Exception):
@@ -87,3 +91,13 @@ def encode_query(req_id: int, what: int, topic: str) -> bytes:
 
 Q_COUNT = 0
 Q_SEQ = 1
+
+
+def encode_peer_event(
+    topic: str, frame: bytes, seq: int, *, log: bool = True, exclude: tuple[int, int] | None = None
+) -> bytes:
+    """A cluster ``PEER_EVENT`` payload (used by tests that impersonate a peer)."""
+    t = topic.encode()
+    node, conn = exclude or (0, 0)
+    flags = (1 if log else 0) | (2 if exclude else 0)
+    return struct.pack("=BHQQH", flags, node, conn, seq, len(t)) + t + frame

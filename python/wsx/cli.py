@@ -82,6 +82,12 @@ class Supervisor:
             extra += ["--tls-cert", self.ns.tls_cert or "", "--tls-key", self.ns.tls_key or ""]
             if getattr(self.ns, "tls_min_13", False):
                 extra.append("--tls-min-13")
+        for flag in ("node", "cluster", "cluster_cert", "cluster_key", "cluster_ca", "cluster_name"):
+            value = getattr(self.ns, flag, None)
+            if value is not None:
+                extra += [f"--{flag.replace('_', '-')}", str(value)]
+        if getattr(self.ns, "cluster_token", None):
+            extra += ["--cluster-token", self.ns.cluster_token]
         cmd = [find_gateway(self.ns.gateway), *gateway_args(self.app, f"{self.ns.host}:{self.ns.port}", self.sock, extra)]
         self.gateway = subprocess.Popen(cmd, env=self.env(), stdout=subprocess.PIPE)
         assert self.gateway.stdout is not None
@@ -179,6 +185,13 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--tls-cert", help="serve wss:// with this PEM certificate chain (SIGHUP the gateway to reload)")
     r.add_argument("--tls-key", help="the matching PEM private key")
     r.add_argument("--tls-min-13", action="store_true", help="refuse TLS 1.2")
+    r.add_argument("--node", type=int, help="this gateway's id in a multi-host cluster")
+    r.add_argument("--cluster", help="comma-separated peer addresses indexed by node id")
+    r.add_argument("--cluster-token", help="shared secret between gateways (or env WSX_CLUSTER_TOKEN)")
+    r.add_argument("--cluster-cert", help="PEM certificate for peer links")
+    r.add_argument("--cluster-key", help="PEM private key for peer links")
+    r.add_argument("--cluster-ca", help="CA used to verify peers")
+    r.add_argument("--cluster-name", help="name peer certificates must carry (default wsx-cluster)")
     r.add_argument("--reference", action="store_true", help="single-process Python gateway (uvicorn), no Rust")
     i = sub.add_parser("inspect", help="print every method with auth, permissions, rate, params and result")
     i.add_argument("app")

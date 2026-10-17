@@ -74,8 +74,9 @@ Reproduce: `cargo +nightly miri test -p wsx-core`;
 * **Rate limits and idempotency keys are per worker process.** The gateway enforces the per-connection call rate
   globally; per-route `rate=` and `key` deduplication live in each worker. Use sticky routing or an external store
   if you need cluster-wide limits.
-* **Workers on one host.** The link is a Unix socket plus shared memory. Multi-host fan-out needs an external bus
-  between gateways (not implemented).
+* **Workers share a host with their gateway** (Unix socket plus shared memory). Several gateways can form a cluster
+  (docs/architecture.md); their peer links are authenticated by a shared token and **plaintext unless you pass
+  `--cluster-cert/--cluster-key/--cluster-ca`**, so run an unencrypted mesh only on a private network.
 * **Signal-forwarded live events** omit `@computed` fields and `online`.
 * **Cookie authentication** is only as safe as your Origin allowlist. Keep it exact.
 * The pure-Python reference gateway is for development and tests, not for load.

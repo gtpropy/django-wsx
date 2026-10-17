@@ -76,6 +76,7 @@ python manage.py wsx run --workers 4            # Rust gateway + 4 Python worker
 * ✅ **Django**: ORM backend with real transactions across `await`s, no N+1 on declared fields, session-cookie and JWT
   auth, `manage.py wsx run`, settings-driven setup ([docs/django.md](docs/django.md)).
 * ✅ **Standalone**: no Django needed; an in-memory backend for tests and demos, and a SQLAlchemy 2.0 async backend ([docs/sqlalchemy.md](docs/sqlalchemy.md)).
+* ✅ **Multi-host**: gateways form a mesh (`--node/--cluster`); each topic's home node sequences it, every node serves resume.
 * ✅ **Security by default**: strict types, Origin allowlist, size/rate/queue limits, pinned JWT algorithms, tokens never
   in URLs, hostile-peer tested links ([docs/security.md](docs/security.md)).
 
@@ -115,7 +116,7 @@ processes do 2.2x the work of one on CPU-bound handlers. The page also lists wha
 
 Discussed in the design, absent from the code (so please do not rely on them):
 
-* `permessage-deflate` in the gateway, and multi-host gateways. (TLS is built in: `--tls-cert/--tls-key`.)
+* `permessage-deflate` in the gateway. (TLS and multi-host gateways are built in.)
 * A multi-threaded worker mode. `wsx._core` is built `gil_used = false` and the whole suite passes on free-threaded
   Python 3.14t, but a worker is still one asyncio thread (parallelism comes from processes). Wheels and a PyPI
   release do not exist yet, and the CI workflows were written but never run.

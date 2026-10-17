@@ -128,6 +128,7 @@ pub struct Registry {
     next_worker: AtomicU64,
     hello: RwLock<Option<(Bytes, bool)>>, // (sys.hello frame, auth required)
     spec: RwLock<Arc<Spec>>,
+    cluster: std::sync::OnceLock<Arc<crate::cluster::Cluster>>,
     admitted: Mutex<(usize, HashMap<IpAddr, usize>)>, // (total, per ip)
 }
 
@@ -144,6 +145,7 @@ impl Registry {
             next_worker: AtomicU64::new(1),
             hello: RwLock::new(None),
             spec: RwLock::new(Arc::new(Spec::default())),
+            cluster: std::sync::OnceLock::new(),
             admitted: Mutex::new((0, HashMap::new())),
         })
     }
@@ -211,6 +213,31 @@ impl Registry {
 
     pub fn worker_count(&self) -> usize {
         self.workers.lock().unwrap().len()
+    }
+
+    pub fn set_cluster(&self, c: Arc<crate::cluster::Cluster>) {
+        let _ = self.cluster.set(c);
+    }
+
+    pub fn cluster(&self) -> Option<&Arc<crate::cluster::Cluster>> {
+        self.cluster.get()
+    }
+
+    /// Publish through the cluster when there is one (the topic's home node sequences it).
+    pub async fn publish_routed(
+        &self,
+        topic: &str,
+        event: &str,
+        data: &[u8],
+        log: bool,
+        exclude: Option<u64>,
+    ) {
+        match self.cluster() {
+            Some(c) => c.publish(self, topic, event, data, log, exclude).await,
+            None => {
+                self.publish(topic, event, data, log, exclude);
+            }
+        }
     }
 
     pub fn set_hello(&self, frame: Bytes, auth_required: bool) {
@@ -347,17 +374,7 @@ impl Registry {
             .map_or(0, |t| t.state.seq())
     }
 
-    /// Assign a seq, encode once, fan out the same `Bytes` to every subscriber.
-    /// `data` must already be validated JSON. Returns the seq (0 for ephemeral events).
-    pub fn publish(
-        &self,
-        topic: &str,
-        event: &str,
-        data: &[u8],
-        log: bool,
-        exclude: Option<u64>,
-    ) -> u64 {
-        let mut shard = self.topic_shard(topic).lock().unwrap();
+    fn prune_if_full(&self, shard: &mut HashMap<String, Topic>) {
         if shard.len() > self.max_topics {
             // Bound memory: forget some idle topics (no subscribers) to make room.
             let idle: Vec<String> = shard
@@ -370,14 +387,18 @@ impl Registry {
                 shard.remove(&k);
             }
         }
-        let t = shard.entry(topic.to_owned()).or_insert_with(|| Topic {
+    }
+
+    fn topic_entry<'a>(&self, shard: &'a mut HashMap<String, Topic>, topic: &str) -> &'a mut Topic {
+        shard.entry(topic.to_owned()).or_insert_with(|| Topic {
             subs: HashMap::new(),
             listeners: HashMap::new(),
             state: TopicState::new(self.replay),
-        });
-        let seq = t.state.next(log);
-        let frame = self.spec().event(topic, event, seq, data);
-        t.state.record(seq, frame.clone());
+        })
+    }
+
+    /// Fan a rendered frame out to local subscribers and tell listening workers.
+    fn deliver(t: &Topic, topic: &str, frame: &Bytes, exclude: Option<u64>) {
         for (id, c) in &t.subs {
             if Some(*id) != exclude {
                 c.push(Out::Frame(frame.clone()));
@@ -397,7 +418,74 @@ impl Registry {
                 ));
             }
         }
-        seq
+    }
+
+    /// Assign a seq, encode once, fan out the same `Bytes` to every local subscriber.
+    /// `data` must already be validated JSON. Returns `(seq, frame)`; seq is 0 for ephemeral events.
+    pub fn publish_homed(
+        &self,
+        topic: &str,
+        event: &str,
+        data: &[u8],
+        log: bool,
+        exclude: Option<u64>,
+    ) -> (u64, Bytes) {
+        self.publish_homed_then(topic, event, data, log, exclude, |_, _| {})
+    }
+
+    /// Like [`publish_homed`], but runs `then(seq, frame)` while the topic is still locked. The cluster uses it
+    /// to enqueue the broadcast in sequence order: if it ran after the lock was released, two concurrent
+    /// publishes could reach a peer swapped. `then` must not block.
+    pub fn publish_homed_then(
+        &self,
+        topic: &str,
+        event: &str,
+        data: &[u8],
+        log: bool,
+        exclude: Option<u64>,
+        then: impl FnOnce(u64, &Bytes),
+    ) -> (u64, Bytes) {
+        let spec = self.spec();
+        let mut shard = self.topic_shard(topic).lock().unwrap();
+        self.prune_if_full(&mut shard);
+        let t = self.topic_entry(&mut shard, topic);
+        let seq = t.state.next(log);
+        let frame = spec.event(topic, event, seq, data);
+        t.state.record(seq, frame.clone());
+        Self::deliver(t, topic, &frame, exclude);
+        then(seq, &frame);
+        (seq, frame)
+    }
+
+    /// Sequence, record and deliver locally. Returns the seq (0 for ephemeral events).
+    pub fn publish(
+        &self,
+        topic: &str,
+        event: &str,
+        data: &[u8],
+        log: bool,
+        exclude: Option<u64>,
+    ) -> u64 {
+        self.publish_homed(topic, event, data, log, exclude).0
+    }
+
+    /// An event another node already sequenced and rendered: remember it (so `sys.resume` works here too)
+    /// and deliver it to local subscribers and listeners.
+    pub fn deliver_remote(
+        &self,
+        topic: &str,
+        seq: u64,
+        frame: Bytes,
+        log: bool,
+        exclude_local: Option<u64>,
+    ) {
+        let mut shard = self.topic_shard(topic).lock().unwrap();
+        self.prune_if_full(&mut shard);
+        let t = self.topic_entry(&mut shard, topic);
+        if log {
+            t.state.observe(seq, frame.clone());
+        }
+        Self::deliver(t, topic, &frame, exclude_local);
     }
 
     /// Frames to re-send for `topic` after `after`, or `None` for a gap.

@@ -18,8 +18,17 @@ async fn main() {
         }
     };
     // Supervisors and tests wait for this line.
+    let extra = match (
+        handle.tls.is_some(),
+        handle.reg.cluster().map(|c| c.cfg.node),
+    ) {
+        (true, Some(n)) => format!(" tls=on node={n}"),
+        (true, None) => " tls=on".to_owned(),
+        (false, Some(n)) => format!(" node={n}"),
+        (false, None) => String::new(),
+    };
     println!(
-        "wsx-gateway ready ws={} link={}",
+        "wsx-gateway ready ws={} link={}{extra}",
         handle.ws_addr,
         sock.display()
     );

@@ -74,3 +74,24 @@ impl Tls {
         Ok(())
     }
 }
+
+/// Client side of a TLS link between gateways: verify the peer against our own CA, by name.
+pub fn connector(ca_path: &str) -> io::Result<tokio_rustls::TlsConnector> {
+    let mut roots = rustls::RootCertStore::empty();
+    let certs: Vec<CertificateDer<'static>> =
+        rustls_pemfile::certs(&mut io::BufReader::new(std::fs::File::open(ca_path)?))
+            .collect::<Result<_, _>>()
+            .map_err(|e| invalid(format!("{ca_path}: {e}")))?;
+    let (added, _) = roots.add_parsable_certificates(certs);
+    if added == 0 {
+        return Err(invalid(format!("{ca_path}: no usable CA certificates")));
+    }
+    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_protocol_versions(&[&TLS13, &TLS12])
+    .map_err(|e| invalid(e.to_string()))?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    Ok(tokio_rustls::TlsConnector::from(Arc::new(cfg)))
+}
