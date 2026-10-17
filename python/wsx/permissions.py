@@ -72,6 +72,9 @@ class _And(Permission):
         self.a, self.b = a, b
         self.static = a.static and b.static
 
+    def __repr__(self) -> str:
+        return f"{self.a!r} & {self.b!r}"
+
     async def check(self, request, ctx):
         return await self.a.check(request, ctx) and await self.b.check(request, ctx)
 
@@ -83,6 +86,9 @@ class _Or(Permission):
     def __init__(self, a: Permission, b: Permission) -> None:
         self.a, self.b = a, b
         self.static = a.static and b.static
+
+    def __repr__(self) -> str:
+        return f"({self.a!r} | {self.b!r})"
 
     async def check(self, request, ctx):
         return await self.a.check(request, ctx) or await self.b.check(request, ctx)
@@ -101,6 +107,9 @@ class _Not(Permission):
         self.static = a.static
         self.object_only = a.object_only
 
+    def __repr__(self) -> str:
+        return f"~{self.a!r}"
+
     async def check(self, request, ctx):
         return True if self.a.object_only else not await self.a.check(request, ctx)
 
@@ -111,9 +120,15 @@ class _Not(Permission):
 class _Anyone(Permission):
     static = True
 
+    def __repr__(self) -> str:
+        return "anyone"
+
 
 class _Authed(Permission):
     static = True
+
+    def __repr__(self) -> str:
+        return "authed"
 
     async def check(self, request, ctx):
         return request.conn.authenticated and is_authenticated(request.user)
@@ -121,6 +136,9 @@ class _Authed(Permission):
 
 class _Staff(Permission):
     static = True
+
+    def __repr__(self) -> str:
+        return "staff"
 
     async def check(self, request, ctx):
         return user_flag(request.user, "is_staff")
@@ -133,6 +151,9 @@ class Owner(Permission):
 
     def __init__(self, field: str | None = None) -> None:
         self.field = field
+
+    def __repr__(self) -> str:
+        return f"owner({self.field})" if self.field else "owner"
 
     async def check_object(self, request, ctx, obj):
         field = self.field or getattr(ctx.resource, "owner_field", "owner")
@@ -162,6 +183,9 @@ class FuncPermission(Permission):
         self.fn = fn
         self._plan: inject.Plan | None = None
         self.__name__ = getattr(fn, "__name__", "perm")
+
+    def __repr__(self) -> str:
+        return self.__name__
 
     async def check(self, request, ctx):
         if self._plan is None:

@@ -24,3 +24,4 @@ class Route:
     source: Any = None
     doc: str = ""
     meta: dict[str, Any] = field(default_factory=dict)
+    schema: Callable[[], dict[str, Any]] | None = None  # lazily describes params/result for docs and clients

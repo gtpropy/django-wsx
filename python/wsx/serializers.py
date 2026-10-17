@@ -7,22 +7,11 @@ import uuid as _uuid
 from collections.abc import Callable, Iterable
 from typing import Any
 
+from ._paths import get_path
+from .db import cursor_val, is_model_instance
 from .errors import Invalid, ValidationFailed
 
 _MISSING: Any = object()
-
-
-def get_path(obj: Any, path: str) -> Any:
-    """Resolve ``a.b.c`` through attributes or mapping keys. Missing -> None."""
-    cur = obj
-    for part in path.split("."):
-        if cur is None:
-            return None
-        if isinstance(cur, dict):
-            cur = cur.get(part)
-        else:
-            cur = getattr(cur, part, None)
-    return cur
 
 
 class Field:
@@ -337,6 +326,8 @@ class Serializer(metaclass=SerializerMeta):
             if f.write_only:
                 continue
             v = f.get_attribute(instance)
+            if v is not None and is_model_instance(v):
+                v = cursor_val(v)  # a related object is represented by its id
             out[name] = None if v is None else f.to_representation(v)
         return out
 
@@ -383,3 +374,51 @@ def field_for_type(tp: Any, **kw: Any) -> Field:
         return ListField(child, **kw)
     cls = TYPE_FIELDS.get(origin or tp)
     return cls(**kw) if cls else Field(**kw)
+
+
+class ModelSerializer(Serializer):
+    """Fields derived from the model via the configured backend.
+
+        class RoomSerializer(ModelSerializer):
+            class Meta:
+                model = Room
+                fields = ["id", "name", "owner"]       # or "__all__"
+                read_only_fields = ["owner"]
+    """
+
+    class Meta:
+        model: Any = None
+        fields: Any = "__all__"
+        exclude: tuple[str, ...] = ()
+        read_only_fields: tuple[str, ...] = ()
+
+    def get_fields(self) -> dict[str, Field]:
+        from .db import get_backend
+
+        declared = super().get_fields()
+        meta = self.Meta
+        if meta.model is None:
+            raise TypeError(f"{type(self).__name__}.Meta.model is required")
+        backend = get_backend()
+        specs = backend.model_fields(meta.model)
+        names = list(specs) if meta.fields == "__all__" else list(meta.fields)
+        names = [n for n in names if n not in getattr(meta, "exclude", ())]
+        out: dict[str, Field] = {}
+        for n in names:
+            if n in declared:
+                out[n] = declared[n]
+                continue
+            spec = specs.get(n)
+            if spec is None:
+                raise TypeError(f"{type(self).__name__}.Meta.fields: {meta.model.__name__} has no field {n!r}")
+            read_only = spec.read_only or n in getattr(meta, "read_only_fields", ())
+            f = field_for_type(spec.tp, required=False if read_only else spec.required, read_only=read_only)
+            if spec.max_length is not None and hasattr(f, "max_length"):
+                f.max_length = spec.max_length  # type: ignore[attr-defined]
+            attr = getattr(backend, "value_attr", None)
+            if attr is not None:
+                f.source = attr(meta.model, n)
+            out[n] = f
+        for n, f in declared.items():  # declared-only fields (e.g. SerializerMethodField)
+            out.setdefault(n, f)
+        return out

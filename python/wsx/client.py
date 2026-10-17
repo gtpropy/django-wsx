@@ -1,0 +1,324 @@
+"""Async Python client: calls, events, auto-reconnect with resume.
+
+    import wsx
+
+    async with wsx.connect("wss://chat.example.com/ws", token=jwt) as ws:
+        room = await ws.rooms.create(name="general")             # attribute proxy == ws.call("rooms.create", ...)
+        sub = await ws.watch("messages", room=room.id)           # subscribes; returns an async event stream
+        await ws.messages.create(room=room.id, text="hello")
+        async for ev in sub:
+            print(ev.event, ev.data)
+
+If the connection drops it reconnects (exponential backoff), re-authenticates, re-subscribes, and asks the
+server to replay events missed since the last sequence number it saw. Calls in flight when the connection
+dropped fail with ``ConnectionError``: re-send them (use ``_key=`` to make that safe for idempotent methods).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import itertools
+import ssl as _ssl
+from collections.abc import AsyncIterator
+from typing import Any
+
+import msgspec
+
+from .remote import AttrDict, RemoteError, wrap
+
+__all__ = ["Client", "connect", "RemoteError"]
+
+_enc = msgspec.json.Encoder()
+_dec = msgspec.json.Decoder()
+
+
+def _text(obj: Any) -> str:
+    """JSON as a *text* frame: bytes would go out as a binary frame, which the server refuses."""
+    return _enc.encode(obj).decode()
+
+
+class EventStream:
+    """Async iterator over events, optionally filtered by event-name prefix and/or topic."""
+
+    def __init__(self, client: "Client", prefix: str | None, topic: str | None) -> None:
+        self._client, self.prefix, self.topic = client, prefix, topic
+        self._q: asyncio.Queue[AttrDict | None] = asyncio.Queue()
+
+    def _offer(self, ev: dict[str, Any]) -> None:
+        if self.prefix is not None and not (ev["event"] == self.prefix or ev["event"].startswith(self.prefix + ".")):
+            return
+        if self.topic is not None and ev.get("topic") != self.topic:
+            return
+        self._q.put_nowait(wrap(ev))
+
+    def __aiter__(self) -> "EventStream":
+        return self
+
+    async def __anext__(self) -> AttrDict:
+        ev = await self._q.get()
+        if ev is None:
+            raise StopAsyncIteration
+        return ev
+
+    async def next(self, timeout: float | None = None) -> AttrDict:
+        return await asyncio.wait_for(self.__anext__(), timeout)
+
+    def _retopic(self, topic: str) -> None:
+        """Narrow to one topic, dropping already-queued events that belong elsewhere."""
+        self.topic = topic
+        kept: list[AttrDict | None] = []
+        while not self._q.empty():
+            ev = self._q.get_nowait()
+            if ev is None or ev.get("topic") == topic:
+                kept.append(ev)
+        for ev in kept:
+            self._q.put_nowait(ev)
+
+    def close(self) -> None:
+        self._client._streams.discard(self)
+        self._q.put_nowait(None)
+
+
+class _Proxy:
+    def __init__(self, client: "Client", prefix: str) -> None:
+        self._c, self._p = client, prefix
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("_"):
+            raise AttributeError(name)
+
+        async def call(**params: Any) -> Any:
+            return await self._c.call(f"{self._p}.{name}", **params)
+
+        return call
+
+
+class Client:
+    def __init__(
+        self,
+        url: str,
+        *,
+        token: str | None = None,
+        origin: str | None = None,
+        headers: dict[str, str] | None = None,
+        reconnect: bool = True,
+        max_backoff: float = 10.0,
+        call_timeout: float = 15.0,
+        ssl: _ssl.SSLContext | None = None,
+    ) -> None:
+        self.url, self.token, self.origin = url, token, origin
+        self.headers = headers or {}
+        self.reconnect, self.max_backoff, self.call_timeout, self.ssl = reconnect, max_backoff, call_timeout, ssl
+        self.hello: AttrDict | None = None
+        self._ws: Any = None
+        self._ids = itertools.count(1)
+        self._pending: dict[int, asyncio.Future[Any]] = {}
+        self._streams: set[EventStream] = set()
+        self._subs: dict[str, tuple[str, dict[str, Any]]] = {}  # topic -> the call that created it
+        self._seq: dict[str, int] = {}
+        self._reader: asyncio.Task[None] | None = None
+        self._ready = asyncio.Event()
+        self._closed = False
+        self.reconnects = 0
+        self._restoring: asyncio.Task[None] | None = None
+
+    # ---------------------------------------------------------------- lifecycle
+    async def __aenter__(self) -> "Client":
+        await self.open()
+        return self
+
+    async def __aexit__(self, *exc: Any) -> None:
+        await self.close()
+
+    async def open(self) -> None:
+        await self._dial()
+        self._reader = asyncio.create_task(self._run())
+
+    async def close(self) -> None:
+        self._closed = True
+        self._ready.clear()
+        if self._reader is not None:
+            self._reader.cancel()
+            with contextlib.suppress(BaseException):
+                await self._reader
+        if self._ws is not None:
+            with contextlib.suppress(Exception):
+                await self._ws.close()
+        self._fail_pending(ConnectionError("client closed"))
+        for s in list(self._streams):
+            s.close()
+
+    async def _dial(self) -> None:
+        from websockets.asyncio.client import connect as ws_connect
+
+        kw: dict[str, Any] = {"max_size": None, "additional_headers": self.headers or None}
+        if self.origin:
+            kw["origin"] = self.origin
+        if self.ssl is not None:
+            kw["ssl"] = self.ssl
+        self._ws = await ws_connect(self.url, **kw)
+        first = _dec.decode(await self._ws.recv())
+        self.hello = wrap(first.get("data", {})) if first.get("event") == "sys.hello" else None
+        if self.token:
+            # not routed through the reader yet: do the request/reply by hand
+            await self._ws.send(_text({"id": 0, "method": "sys.auth", "params": {"token": self.token}}))
+            while True:
+                f = _dec.decode(await self._ws.recv())
+                if f.get("id") == 0:
+                    if "error" in f:
+                        raise RemoteError(f["error"])
+                    break
+        self._ready.set()
+
+    # --------------------------------------------------------------------- io
+    async def _run(self) -> None:
+        backoff = 0.2
+        while not self._closed:
+            try:
+                async for raw in self._ws:
+                    self._on_frame(_dec.decode(raw))
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+            if self._closed or not self.reconnect:
+                break
+            self._ready.clear()
+            self._fail_pending(ConnectionError("connection lost"))
+            if not await self._redial(backoff):
+                break
+        self._ready.clear()
+        self._fail_pending(ConnectionError("connection closed"))
+        for s in list(self._streams):
+            s.close()
+
+    async def _redial(self, backoff: float) -> bool:
+        """Reconnect with exponential backoff; on success start restoring subscriptions in the background."""
+        while not self._closed:
+            try:
+                await asyncio.sleep(backoff)
+                await self._dial()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                backoff = min(backoff * 2, self.max_backoff)
+                continue
+            self.reconnects += 1
+            self._restoring = asyncio.create_task(self._restore())  # needs the read loop running for replies
+            return True
+        return False
+
+    async def _restore(self) -> None:
+        """After a reconnect: join the same topics again, then replay what was missed."""
+        try:
+            for method, params in list(self._subs.values()):
+                await self._call_raw(method, params)
+            if self._seq:
+                topics = {t: s for t, s in self._seq.items() if t in self._subs}
+                if topics:
+                    await self._call_raw("sys.resume", {"topics": topics})
+        except Exception:
+            pass
+
+    def _on_frame(self, f: Any) -> None:
+        if not isinstance(f, dict):
+            return
+        if "event" in f:
+            seq, topic = f.get("seq", 0), f.get("topic")
+            if seq and topic:
+                self._seq[topic] = max(self._seq.get(topic, 0), seq)
+            for s in tuple(self._streams):
+                s._offer(f)
+            return
+        cid = f.get("id")
+        fut = self._pending.get(cid)
+        if fut is None or fut.done():
+            return
+        if "error" in f:
+            fut.set_exception(RemoteError(f["error"]))
+        elif f.get("done") or "result" in f:
+            fut.set_result(f)
+        elif "chunk" in f:
+            fut.chunks.append(f["chunk"])  # type: ignore[attr-defined]
+
+    def _fail_pending(self, exc: Exception) -> None:
+        for fut in self._pending.values():
+            if not fut.done():
+                fut.set_exception(exc)
+        self._pending.clear()
+
+    async def _call_raw(self, method: str, params: dict[str, Any], key: str | None = None) -> Any:
+        cid = next(self._ids)
+        fut: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+        fut.chunks = []  # type: ignore[attr-defined]
+        self._pending[cid] = fut
+        frame: dict[str, Any] = {"id": cid, "method": method, "params": params}
+        if key:
+            frame["key"] = key
+        try:
+            await self._ws.send(_text(frame))
+            f = await asyncio.wait_for(fut, self.call_timeout)
+        finally:
+            self._pending.pop(cid, None)
+        if f.get("done"):
+            return wrap(fut.chunks)  # type: ignore[attr-defined]
+        return wrap(f["result"])
+
+    # --------------------------------------------------------------------- API
+    async def call(self, method: str, *, _key: str | None = None, **params: Any) -> Any:
+        """Call a method and return its result. Raises ``RemoteError`` for server errors."""
+        if not self._ready.is_set():
+            await asyncio.wait_for(self._ready.wait(), self.call_timeout)
+        return await self._call_raw(method, params, _key)
+
+    async def notify(self, method: str, **params: Any) -> None:
+        await self._ready.wait()
+        await self._ws.send(_text({"method": method, "params": params}))
+
+    def events(self, prefix: str | None = None, *, topic: str | None = None) -> EventStream:
+        s = EventStream(self, prefix, topic)
+        self._streams.add(s)
+        return s
+
+    async def watch(self, resource: str, **params: Any) -> EventStream:
+        """Subscribe to a live resource (``<resource>.watch``) and return its event stream."""
+        method = f"{resource}.watch"
+        stream = self.events()  # open before the reply so no event can slip past
+        try:
+            res = await self.call(method, **params)
+        except BaseException:
+            stream.close()
+            raise
+        topic = res["topic"]
+        self._subs[topic] = (method, params)
+        self._seq.setdefault(topic, res.get("seq", 0))
+        stream._retopic(topic)
+        return stream
+
+    async def subscribe(self, topic: str) -> EventStream:
+        """Join a declared channel (``sys.subscribe``)."""
+        stream = self.events(topic=topic)
+        try:
+            res = await self.call("sys.subscribe", topic=topic)
+        except BaseException:
+            stream.close()
+            raise
+        self._subs[topic] = ("sys.subscribe", {"topic": topic})
+        self._seq.setdefault(topic, res.get("seq", 0))
+        return stream
+
+    def __getattr__(self, name: str) -> _Proxy:
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return _Proxy(self, name)
+
+
+@contextlib.asynccontextmanager
+async def connect(url: str, **kw: Any) -> AsyncIterator[Client]:
+    client = Client(url, **kw)
+    await client.open()
+    try:
+        yield client
+    finally:
+        await client.close()

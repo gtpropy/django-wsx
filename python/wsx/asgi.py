@@ -25,8 +25,20 @@ def make_asgi(app: Any) -> Callable[..., Any]:
                     return
         if kind != "websocket":
             if kind == "http":
-                await send({"type": "http.response.start", "status": 404, "headers": []})
-                await send({"type": "http.response.body", "body": b""})
+                status, body, ctype = 404, b"", b"text/plain"
+                if getattr(app, "playground", False) and scope.get("method", "GET") == "GET":
+                    from .playground import page
+
+                    path = scope.get("path", "")
+                    if path in ("/_wsx", "/_wsx/"):
+                        status, body, ctype = 200, page().encode(), b"text/html; charset=utf-8"
+                    elif path == "/_wsx/schema.json":
+                        import json
+
+                        status, body, ctype = 200, json.dumps(app.schema()).encode(), b"application/json"
+                await send({"type": "http.response.start", "status": status,
+                            "headers": [(b"content-type", ctype), (b"cache-control", b"no-store")]})
+                await send({"type": "http.response.body", "body": body})
             return
 
         await receive()  # websocket.connect

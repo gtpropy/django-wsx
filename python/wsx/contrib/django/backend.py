@@ -62,6 +62,11 @@ class DjangoBackend:
             )
         return out
 
+    def value_attr(self, model: type[models.Model], name: str) -> str:
+        """Attribute holding a field's plain value: a foreign key's ``<name>_id`` (no row fetch)."""
+        f = model._meta.get_field(name)
+        return f.attname if f.is_relation else name  # type: ignore[attr-defined]
+
     def related_pk(self, obj: Any, field: str) -> Any:
         """The foreign key's id without fetching the related row (a lazy fetch would hit the DB from the loop)."""
         return getattr(obj, type(obj)._meta.get_field(field).attname)  # type: ignore[attr-defined]

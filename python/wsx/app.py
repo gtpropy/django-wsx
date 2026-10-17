@@ -147,6 +147,10 @@ class WSX:
         self.resources: dict[str, type] = {}
         self.resources_by_model: dict[type, type] = {}
         self._compiled: dict[type, Any] = {}
+        self.schema_defs: dict[str, Any] = {}
+        self.title = "wsx app"
+        self.playground = False  # dev only: the reference gateway serves /_wsx/ when True
+        self.version = "0"
         self._plans: dict[Callable[..., Any], inject.Plan] = {}
         self._idem: OrderedDict[tuple[Any, ...], tuple[float, "asyncio.Future[Any]"]] = OrderedDict()
         self._on_connect: list[Callable[[Conn], Any]] = []
@@ -172,7 +176,9 @@ class WSX:
 
     def include(self, *items: Any) -> "WSX":
         from .resource import Resource
+        from .routers import Router
         from .views import APIView
+        from .viewsets import ViewSetMixin
 
         for item in items:
             if isinstance(item, type) and issubclass(item, Resource):
@@ -180,6 +186,12 @@ class WSX:
                     self.add_route(r)
             elif isinstance(item, type) and issubclass(item, APIView):
                 for r in item.build(self):
+                    self.add_route(r)
+            elif isinstance(item, Router):
+                for r in item.build(self):
+                    self.add_route(r)
+            elif isinstance(item, type) and issubclass(item, ViewSetMixin):
+                for r in item.build_routes(self, getattr(item, "basename", "") or item.__name__.removesuffix("ViewSet").lower()):
                     self.add_route(r)
             elif isinstance(item, Group):
                 continue
@@ -216,9 +228,13 @@ class WSX:
                     await permissions.enforce(perm, request, ctx)
                 return await inject.invoke(plan, kwargs)
 
+            from .schema import plan_schema
+
             self.add_route(
                 Route(name, run, auth=auth, rate=as_rate(rate), lane=lane or "", idempotent=idempotent,
-                      envelope=envelope, source=fn, doc=inspect.getdoc(fn) or "")
+                      envelope=envelope, source=fn, doc=inspect.getdoc(fn) or "",
+                      schema=lambda: plan_schema(self, self.plan_for(fn)),
+                      meta={"perms": repr(perm) if perm is not None else "-", "kind": "function"})
             )
             return fn
 
@@ -547,6 +563,18 @@ class WSX:
         if obj is None:
             raise NotFound(f"{tp.__name__} not found")
         return obj
+
+    # ------------------------------------------------------------------ schema
+    def schema(self) -> dict[str, Any]:
+        """JSON description of every method, event and channel (feeds clients, docs, the playground)."""
+        from .schema import build_schema
+
+        return build_schema(self)
+
+    def asyncapi(self) -> dict[str, Any]:
+        from .schema import build_asyncapi
+
+        return build_asyncapi(self)
 
     # ------------------------------------------------------------- integration
     def test_client(self, user: Any = None, **kw: Any) -> Any:

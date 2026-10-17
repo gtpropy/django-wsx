@@ -18,8 +18,8 @@ from typing import Any, Protocol
 
 import msgspec
 
+from ._paths import get_path
 from .errors import InvalidRequest
-from .serializers import get_path
 
 
 @dataclass(slots=True)

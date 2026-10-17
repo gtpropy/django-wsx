@@ -20,8 +20,9 @@ from dataclasses import dataclass
 from typing import Any, ClassVar, Generic, TypeVar
 
 from . import inject
-from .db import Query, cursor_val, order_spec
+from .db import Query, cursor_val
 from .errors import Forbidden, Invalid, NotFound, ValidationFailed
+from .listing import LIST_KEYS, Cursor, apply_to_query, finish_page, normalize_filters, parse_list_params
 from .permissions import Permission, authed, enforce
 from .request import Request
 from .route import Route
@@ -31,15 +32,6 @@ from .throttling import Rate, as_rate
 M = TypeVar("M")
 
 STD_ACTIONS = ("list", "get", "create", "update", "delete")
-LIST_KEYS = {"filter", "search", "order", "limit", "cursor"}
-
-
-@dataclass(frozen=True, slots=True)
-class Cursor:
-    """Keyset pagination with signed, opaque cursors."""
-
-    size: int = 50
-    max: int = 100
 
 
 @dataclass(frozen=True, slots=True)
@@ -226,9 +218,7 @@ class _Compiled:
         self.live = cls.live if isinstance(cls.live, Live) else (Live() if cls.live else None)
         self._compile_out()
         self._compile_in()
-        self.filter_allow = {
-            f: {lk} if isinstance(lk, str) else set(lk) for f, lk in cls.filters.items()
-        }
+        self.filter_allow = normalize_filters(cls.filters)
         names = cls.ordering if cls.ordering is not None else [".".join(f.parts) for f in self.out]
         self.order_allow = set(names) | {self.pk}
         default = cls.order if cls.order is not None else self.pk
@@ -441,11 +431,17 @@ class _Compiled:
         for name, impl in std.items():
             if name in overridden:
                 continue
-            routes.append(self._route(name, impl))
+            routes.append(self._route(name, impl, schema=lambda n=name: self.std_schema(n)))
         routes.extend(self._custom_routes())
         return routes
 
-    def _route(self, name: str, impl: Callable[..., Any], opts: Mapping[str, Any] | None = None) -> Route:
+    def _route(
+        self,
+        name: str,
+        impl: Callable[..., Any],
+        opts: Mapping[str, Any] | None = None,
+        schema: Callable[[], dict[str, Any]] | None = None,
+    ) -> Route:
         cls, app = self.cls, self.app
         opts = opts or {}
 
@@ -461,6 +457,8 @@ class _Compiled:
             rate=as_rate(opts.get("rate", cls.rate)),
             idempotent=name in cls.idempotent or bool(opts.get("idempotent")),
             source=cls,
+            schema=schema,
+            meta={"perms": repr(opts.get("perm") or self.perm_for(name)), "kind": "resource"},
         )
 
     def _custom_routes(self) -> list[Route]:
@@ -490,8 +488,82 @@ class _Compiled:
                     await self.finish_perms(res, perm, obj)
                     return await inject.invoke(plan, kwargs, res)
 
-                out.append(self._route(n, impl, opts))
+
+                out.append(self._route(n, impl, opts, schema=lambda plan=plan: self._custom_schema(plan)))
         return out
+
+    # --------------------------------------------------------------- schema
+    def out_schema(self) -> dict[str, Any]:
+        from .schema import ANY, obj, py_type_schema
+
+        root: dict[str, Any] = obj()
+        for f in self.out:
+            if f.kind == "online":
+                leaf: dict[str, Any] = {"type": "integer"}
+            elif f.kind == "attr" and "." not in f.path and f.path in self.specs:
+                leaf = py_type_schema(self.specs[f.path].tp)
+            else:
+                leaf = ANY
+            node = root
+            for part in f.parts[:-1]:
+                node = node["properties"].setdefault(part, obj())
+            node["properties"][f.parts[-1]] = leaf
+        return root
+
+    def _parent_prop(self) -> dict[str, Any]:
+        from .schema import ID
+
+        cls = self.cls
+        return {cls.parent_key: ID} if cls.parent is not None else {}
+
+    def std_schema(self, name: str) -> dict[str, Any]:
+        from .schema import ANY, ID, obj, serializer_schema
+
+        cls = self.cls
+        parent = self._parent_prop()
+        out = self.out_schema()
+        req_parent = list(parent)
+        if name == "list":
+            props = {
+                "filter": {"type": "object", "description": "allowed: " + ", ".join(
+                    f"{f}__{lk}" for f, lks in sorted(self.filter_allow.items()) for lk in sorted(lks))},
+                "search": {"type": "string"},
+                "order": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]},
+                "limit": {"type": "integer", "minimum": 1, "maximum": cls.page.max},
+                "cursor": {"type": "string"},
+                **parent,
+            }
+            return {"params": obj(props, req_parent), "result": obj({"items": {"type": "array", "items": out}, "next": {"type": ["string", "null"]}})}
+        if name == "get":
+            return {"params": obj({"pk": ID, **parent}, ["pk", *req_parent]), "result": out}
+        if name == "create":
+            w = serializer_schema(self.In, writable=True)
+            return {"params": obj({**w["properties"], **parent}, [*w.get("required", []), *req_parent]), "result": out}
+        if name == "update":
+            w = serializer_schema(self.In, writable=True)
+            return {"params": obj({"pk": ID, **w["properties"], **parent}, ["pk", *req_parent]), "result": out}
+        if name == "delete":
+            return {"params": obj({"pk": ID, **parent}, ["pk", *req_parent]), "result": obj({"deleted": ID})}
+        if name in ("watch", "unwatch"):
+            return {"params": obj(parent, req_parent), "result": obj({"topic": {"type": "string"}, "seq": {"type": "integer"}})}
+        return {"params": obj(), "result": ANY}
+
+    def _custom_schema(self, plan: Any) -> dict[str, Any]:
+        from .schema import plan_schema
+
+        s = plan_schema(self.app, plan)
+        for k, v in self._parent_prop().items():
+            s["params"]["properties"].setdefault(k, v)
+            s["params"].setdefault("required", []).append(k)
+        return s
+
+    def event_schemas(self) -> dict[str, Any]:
+        if self.live is None:
+            return {}
+        out = self.out_schema()
+        topic = self.live.topic or (self.cls.name if self.cls.parent is None else "{parent}")
+        names = self.live.only or ("created", "updated", "deleted")
+        return {f"{self.cls.name}.{e}": {"topic": topic, "data": out} for e in names}
 
     # --------------------------------------------------------- std actions
     async def std_list(self, res: Resource[Any]) -> dict[str, Any]:
@@ -506,46 +578,19 @@ class _Compiled:
         )
         if cls.parent is not None:
             q.filters.append((cls.parent_field, "exact", cursor_val(res.parent_obj)))
-        flt = data.get("filter") or {}
-        if not isinstance(flt, dict):
-            raise ValidationFailed({"filter": ["Expected an object."]})
-        for key, val in flt.items():
-            fname, _, lookup = str(key).partition("__")
-            lookup = lookup or "exact"
-            if lookup not in self.filter_allow.get(fname, ()):
-                raise ValidationFailed({"filter": [f"Filtering by '{key}' is not allowed."]})
-            q.filters.append((fname, lookup, val))
-        term = data.get("search")
-        if term is not None:
-            if not cls.search or not isinstance(term, str):
-                raise ValidationFailed({"search": ["Search is not available."]})
-            q.search = (list(cls.search), term[:200])
-        order = data.get("order")
-        if order is None:
-            order = self.default_order
-        elif isinstance(order, str):
-            order = [order]
-        if not isinstance(order, list) or not order or any(
-            not isinstance(o, str) or o.lstrip("-") not in self.order_allow for o in order
-        ):
-            raise ValidationFailed({"order": ["Ordering by this field is not allowed."]})
-        names, _ = order_spec(order, self.pk)
-        q.order = order
-        size = data.get("limit", cls.page.size)
-        if isinstance(size, bool) or not isinstance(size, int) or size < 1:
-            raise ValidationFailed({"limit": ["Expected a positive integer."]})
-        size = min(size, cls.page.max)
-        token = data.get("cursor")
-        if token is not None:
-            if not isinstance(token, str):
-                raise ValidationFailed({"cursor": ["Invalid cursor."]})
-            q.after = self.app.cursors.decode(token)
-        q.limit = size + 1
+        p = parse_list_params(
+            data,
+            allow_filters=self.filter_allow,
+            search_fields=cls.search,
+            order_allow=self.order_allow,
+            default_order=self.default_order,
+            page=cls.page,
+            pk_name=self.pk,
+            cursors=self.app.cursors,
+        )
+        apply_to_query(q, p)
         rows = await self.backend.list(cls.model, q)
-        nxt = None
-        if len(rows) > size:
-            rows = rows[:size]
-            nxt = self.app.cursors.encode([cursor_val(get_path(rows[-1], n)) for n in names])
+        rows, nxt = finish_page(rows, p, self.app.cursors)
         return {"items": [await self.project(res, o) for o in rows], "next": nxt}
 
     async def std_get(self, res: Resource[Any]) -> dict[str, Any]:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import json
 import os
 import secrets
 import shutil
@@ -171,10 +172,57 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--gateway-arg", action="append", help="extra gateway flag (repeatable)")
     r.add_argument("--socket", help="fixed Unix socket path for the worker link (default: a private temp dir)")
     r.add_argument("--reference", action="store_true", help="single-process Python gateway (uvicorn), no Rust")
+    i = sub.add_parser("inspect", help="print every method with auth, permissions, rate, params and result")
+    i.add_argument("app")
+    sc = sub.add_parser("schema", help="print the app's JSON schema (or AsyncAPI 3.0)")
+    sc.add_argument("app")
+    sc.add_argument("--format", choices=["wsx", "asyncapi"], default="wsx")
+    sc.add_argument("-o", "--output")
+    cl = sub.add_parser("client", help="generate a typed client")
+    cl.add_argument("lang", choices=["ts", "py"])
+    cl.add_argument("app")
+    cl.add_argument("-o", "--output")
+    pg = sub.add_parser("playground", help="serve the web playground")
+    pg.add_argument("app")
+    pg.add_argument("--url", default="ws://127.0.0.1:8000/", help="WebSocket URL of the running server")
+    pg.add_argument("--host", default="127.0.0.1")
+    pg.add_argument("--port", type=int, default=8765)
     ns = p.parse_args(argv)
     if ns.cmd == "run":
         return run_reference(ns) if ns.reference else Supervisor(ns).run()
+    app = load_app(ns.app)
+    if ns.cmd == "inspect":
+        from .codegen import inspect_table
+
+        print(inspect_table(app))
+        return 0
+    if ns.cmd == "schema":
+        doc = app.asyncapi() if ns.format == "asyncapi" else app.schema()
+        _emit(json.dumps(doc, indent=2), ns.output)
+        return 0
+    if ns.cmd == "client":
+        from .codegen import generate_py, generate_ts
+
+        _emit((generate_ts if ns.lang == "ts" else generate_py)(app.schema()), ns.output)
+        return 0
+    if ns.cmd == "playground":
+        from .playground import serve
+
+        srv = serve(app, ns.url, ns.host, ns.port)
+        print(f"wsx playground on http://{ns.host}:{srv.server_address[1]}/  (talks to {ns.url})", flush=True)
+        try:
+            srv.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        return 0
     return 2
+
+
+def _emit(text: str, output: str | None) -> None:
+    if output:
+        Path(output).write_text(text if text.endswith("\n") else text + "\n")
+    else:
+        print(text)
 
 
 if __name__ == "__main__":
