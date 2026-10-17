@@ -82,6 +82,35 @@ export interface ClientOptions {
 
 type Pending = { resolve: (v: any) => void; reject: (e: unknown) => void; timer: any; chunks: unknown[] };
 
+export class LiveQuery {
+  client: WsxClient; resource: string; params: Record<string, unknown>; onChange: (items: any[], kind: string) => void;
+  qid = ""; topic = ""; closedError: unknown = null;
+  _map = new Map<unknown, any>(); _order: unknown[] = [];
+  constructor(client: WsxClient, resource: string, params: Record<string, unknown>, onChange: (items: any[], kind: string) => void) {
+    this.client = client; this.resource = resource; this.params = params; this.onChange = onChange;
+  }
+  get items(): any[] { return this._order.filter((pk) => this._map.has(pk)).map((pk) => this._map.get(pk)); }
+  async _start(): Promise<void> {
+    const res = await this.client._send(`${this.resource}.query`, this.params);
+    this.qid = res.query; this.topic = res.topic;
+    this._order = res.order;
+    this._map = new Map(res.order.map((pk: unknown, i: number) => [pk, res.items[i]]));
+    this.onChange(this.items, "snapshot");
+  }
+  _offer(f: any): void {
+    if (f.topic !== this.topic) return;
+    if (String(f.event).endsWith(".closed")) { this.closedError = f.data.error; this.onChange([], "closed"); return; }
+    for (const pk of f.data.removed) this._map.delete(pk);
+    for (const u of [...f.data.updated, ...f.data.added]) this._map.set(u.pk, u.item);
+    this._order = f.data.order;
+    this.onChange(this.items, "diff");
+  }
+  async close(): Promise<void> {
+    this.client._live.delete(this);
+    try { await this.client._send(`${this.resource}.unquery`, { query: this.qid }); } catch { /* connection gone */ }
+  }
+}
+
 export class WsxClient {
   url: string;
   opts: ClientOptions;
@@ -95,6 +124,7 @@ export class WsxClient {
   _seq = new Map<string, number>();
   _closed = false;
   _backoff = 200;
+  _live = new Set<LiveQuery>();
 
   constructor(url: string, opts: ClientOptions = {}) {
     this.url = url;
@@ -169,11 +199,13 @@ export class WsxClient {
       const topics: Record<string, number> = {};
       for (const [t, s] of this._seq) if (this._subs.has(t)) topics[t] = s;
       if (Object.keys(topics).length) await this._send("sys.resume", { topics });
+      for (const lq of this._live) await lq._start(); // live queries restart from a fresh snapshot
     } catch { /* the next disconnect retries */ }
   }
 
   _onFrame(f: any): void {
     if (f.event !== undefined) {
+      for (const lq of this._live) lq._offer(f);
       if (f.seq && f.topic) this._seq.set(f.topic, Math.max(this._seq.get(f.topic) ?? 0, f.seq));
       for (const key of [f.event, "*"]) this._listeners.get(key)?.forEach((cb) => cb(f));
       return;
@@ -237,6 +269,14 @@ export class WsxClient {
     this._subs.set(topic, { method: "sys.subscribe", params: { topic } });
     if (!this._seq.has(topic)) this._seq.set(topic, res.seq ?? 0);
     return res;
+  }
+
+  /** Keep a server-side query mirrored locally; `onChange` fires after the snapshot and after every diff. */
+  async liveQuery(resource: string, params: Record<string, unknown> = {}, onChange: (items: any[], kind: string) => void = () => {}): Promise<LiveQuery> {
+    const lq = new LiveQuery(this, resource, params, onChange);
+    await lq._start();
+    this._live.add(lq);
+    return lq;
   }
 
   /** `client.api.rooms.create({...})` -- the same calls, grouped by resource. */

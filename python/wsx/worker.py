@@ -37,6 +37,7 @@ class GatewayPubSub:
 
     def __init__(self, link_: "WorkerLink") -> None:
         self._link = link_
+        self._listeners: dict[str, list[Any]] = {}
 
     def subscribe(self, conn: "Conn", topic: str) -> None:
         conn.topics.add(topic)
@@ -64,6 +65,29 @@ class GatewayPubSub:
 
     def replay(self, topic: str, after: int) -> list[bytes] | None:
         return None  # resume is answered by the gateway
+
+    def listen(self, topic: str, callback: Any) -> None:
+        """Be told when ``topic`` is published to anywhere (any worker, any process). No frame is delivered."""
+        first = topic not in self._listeners
+        self._listeners.setdefault(topic, []).append(callback)
+        if first:
+            self._link.send(Kind.SUBSCRIBE, 0, topic.encode())
+
+    def unlisten(self, topic: str, callback: Any) -> None:
+        cbs = self._listeners.get(topic, [])
+        if callback in cbs:
+            cbs.remove(callback)
+        if not cbs and topic in self._listeners:
+            del self._listeners[topic]
+            self._link.send(Kind.UNSUBSCRIBE, 0, topic.encode())
+
+    def resubscribe_listeners(self) -> None:
+        for topic in self._listeners:
+            self._link.send(Kind.SUBSCRIBE, 0, topic.encode())
+
+    def notify(self, topic: str) -> None:
+        for cb in tuple(self._listeners.get(topic, ())):
+            cb(topic)
 
 
 INBOX_LIMIT = 10_000
@@ -269,6 +293,9 @@ class WorkerLink:
         reader, writer = await asyncio.open_unix_connection(sock=sock)
         self._writer = writer
         self.ready.set()
+        resub = getattr(self.app.pubsub, "resubscribe_listeners", None)
+        if resub is not None:
+            resub()  # listeners registered before (re)connecting
         try:
             if self.transport == "ring":
                 self._loop.add_reader(self._cons.fileno(), self._on_ring_readable)
@@ -337,6 +364,10 @@ class WorkerLink:
             await self._open_conn(rec)
         elif kind == Kind.CLOSED:
             await self._drop_conn(rec.conn)
+        elif kind == Kind.EVENT:
+            if len(rec.payload) >= 2:
+                (n,) = struct.unpack_from("=H", rec.payload)
+                self.app.pubsub.notify(rec.payload[2 : 2 + n].decode("utf-8", "replace"))  # type: ignore[attr-defined]
         elif kind == Kind.QUERY_RES:
             if len(rec.payload) == 16:
                 rid, value = struct.unpack("=QQ", rec.payload)

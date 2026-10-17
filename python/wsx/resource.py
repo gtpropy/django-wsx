@@ -57,7 +57,10 @@ def computed(fn: Callable[..., Any]) -> Callable[..., Any]:
 
 
 def action(**opts: Any) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
-    """Options for a custom action: ``rate``, ``auth``, ``perm``, ``name``, ``idempotent``."""
+    """Options for a custom action: ``rate``, ``auth``, ``perm``, ``name``, ``idempotent``, ``changes``.
+
+    ``changes=False`` marks a read-only action; otherwise live queries are refreshed after it runs.
+    """
 
     def deco(fn: Callable[..., Any]) -> Callable[..., Any]:
         fn._wsx_action = opts  # type: ignore[attr-defined]
@@ -406,13 +409,17 @@ class _Compiled:
             raise ValidationFailed({str(e.args[0]): ["This field is required."]}) from None
 
     async def publish(self, res: Resource[Any], event: str, obj: Any, payload: Any) -> None:
-        if self.live is None or (self.live.only and event not in self.live.only):
+        if self.live is None:
             return
-        topic = self.topic(res, obj)
         name = f"{self.cls.name}.{event}"
+        topic = self.topic(res, obj)
+        wanted = not self.live.only or event in self.live.only
 
         async def send() -> None:
-            await self.app.pubsub.publish(topic, name, payload)
+            if wanted:
+                await self.app.pubsub.publish(topic, name, payload)
+            # tell every worker that live queries over this resource may have changed
+            await self.app.pubsub.publish(f"__lq.{self.cls.name}", "changed", {}, log=False)
 
         await self.backend.after_commit(send)
 
@@ -428,6 +435,8 @@ class _Compiled:
         if self.live is not None:
             std["watch"] = self.std_watch
             std["unwatch"] = self.std_unwatch
+            std["query"] = self.std_query
+            std["unquery"] = self.std_unquery
         for name, impl in std.items():
             if name in overridden:
                 continue
@@ -486,7 +495,11 @@ class _Compiled:
                     kwargs = await inject.resolve(plan, res.ctx)
                     obj = next((v for v in kwargs.values() if isinstance(v, cls.model)), None)
                     await self.finish_perms(res, perm, obj)
-                    return await inject.invoke(plan, kwargs, res)
+                    result = await inject.invoke(plan, kwargs, res)
+                    if self.live is not None and opts.get("changes", True):
+                        # a custom action may change what live queries see (membership, visibility...)
+                        await self.app.pubsub.publish(f"__lq.{cls.name}", "changed", {}, log=False)
+                    return result
 
 
                 out.append(self._route(n, impl, opts, schema=lambda plan=plan: self._custom_schema(plan)))
@@ -544,6 +557,14 @@ class _Compiled:
             return {"params": obj({"pk": ID, **w["properties"], **parent}, ["pk", *req_parent]), "result": out}
         if name == "delete":
             return {"params": obj({"pk": ID, **parent}, ["pk", *req_parent]), "result": obj({"deleted": ID})}
+        if name == "query":
+            lst = self.std_schema("list")
+            props = {k: v for k, v in lst["params"]["properties"].items() if k != "cursor"}
+            return {"params": obj(props, lst["params"].get("required", [])), "result": obj({
+                "query": {"type": "string"}, "topic": {"type": "string"}, "items": {"type": "array", "items": out},
+                "order": {"type": "array", "items": {"anyOf": [{"type": "integer"}, {"type": "string"}]}}})}
+        if name == "unquery":
+            return {"params": obj({"query": {"type": "string"}}, ["query"]), "result": obj({"query": {"type": "string"}})}
         if name in ("watch", "unwatch"):
             return {"params": obj(parent, req_parent), "result": obj({"topic": {"type": "string"}, "seq": {"type": "integer"}})}
         return {"params": obj(), "result": ANY}
@@ -563,14 +584,21 @@ class _Compiled:
         out = self.out_schema()
         topic = self.live.topic or (self.cls.name if self.cls.parent is None else "{parent}")
         names = self.live.only or ("created", "updated", "deleted")
-        return {f"{self.cls.name}.{e}": {"topic": topic, "data": out} for e in names}
+        events = {f"{self.cls.name}.{e}": {"topic": topic, "data": out} for e in names}
+        item = {"type": "object", "properties": {"pk": {"anyOf": [{"type": "integer"}, {"type": "string"}]}, "item": out}}
+        pk = {"anyOf": [{"type": "integer"}, {"type": "string"}]}
+        events[f"{self.cls.name}.diff"] = {"topic": "query:{query}", "data": {"type": "object", "properties": {
+            "query": {"type": "string"}, "added": {"type": "array", "items": item}, "updated": {"type": "array", "items": item},
+            "removed": {"type": "array", "items": pk}, "order": {"type": "array", "items": pk}}}}
+        return events
 
     # --------------------------------------------------------- std actions
-    async def std_list(self, res: Resource[Any]) -> dict[str, Any]:
+    async def list_rows(self, res: Resource[Any], *, live: bool = False) -> tuple[list[Any], Any]:
+        """Authorise, validate and run a list query (shared by ``list`` and live queries)."""
         cls, data = self.cls, res.request.data
         perm = await self.prepare(res, "list")
         await self.finish_perms(res, perm)
-        allowed = set(LIST_KEYS) | ({cls.parent_key} if cls.parent else set())
+        allowed = (set(LIST_KEYS) - ({"cursor"} if live else set())) | ({cls.parent_key} if cls.parent else set())
         self.check_keys(data, allowed)
 
         q = Query(
@@ -589,9 +617,24 @@ class _Compiled:
             cursors=self.app.cursors,
         )
         apply_to_query(q, p)
-        rows = await self.backend.list(cls.model, q)
+        return await self.backend.list(cls.model, q), p
+
+    async def std_list(self, res: Resource[Any]) -> dict[str, Any]:
+        rows, p = await self.list_rows(res)
         rows, nxt = finish_page(rows, p, self.app.cursors)
         return {"items": [await self.project(res, o) for o in rows], "next": nxt}
+
+    async def std_query(self, res: Resource[Any]) -> dict[str, Any]:
+        """Snapshot + diffs for a filtered, ordered window of this resource."""
+        qid, items, order = await self.app.live_queries.add(self, res)
+        return {"query": qid, "topic": f"query:{qid}", "items": items, "order": order}
+
+    async def std_unquery(self, res: Resource[Any]) -> dict[str, Any]:
+        qid = res.request.data.get("query")
+        if not isinstance(qid, str):
+            raise ValidationFailed({"query": ["This field is required."]})
+        self.app.live_queries.remove(res.conn, qid)
+        return {"query": qid}
 
     async def std_get(self, res: Resource[Any]) -> dict[str, Any]:
         cls = self.cls

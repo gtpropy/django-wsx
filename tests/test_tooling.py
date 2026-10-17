@@ -227,6 +227,57 @@ async def test_generated_typescript_client_end_to_end_in_node(rust, tmp_path):
     assert out["reconnects"] == 1
 
 
+LIVE_NODE_SCRIPT = """
+import { WsxClient } from "./client.ts";
+const url = process.argv[2];
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+async function until(cond: () => boolean, ms = 10000) {
+  const end = Date.now() + ms;
+  while (!cond()) { if (Date.now() > end) throw new Error("timeout waiting"); await sleep(20); }
+}
+const a = new WsxClient(url, { token: "ta" });
+const b = new WsxClient(url, { token: "tb" });
+await a.connect(); await b.connect();
+await b.api.rooms.create({ name: "first" });
+const kinds: string[] = [];
+const lq = await a.liveQuery("rooms", { limit: 5 }, (_items, kind) => kinds.push(kind));
+const out: any = { snapshot: lq.items.map((r: any) => r.name) };
+const made = await b.api.rooms.create({ name: "second" });
+await until(() => lq.items.length === 2);
+out.afterCreate = lq.items.map((r: any) => r.name);
+await b.call("rooms.update", { pk: made.id, name: "second!" });
+await until(() => lq.items[0].name === "second!");
+await b.call("rooms.delete", { pk: made.id });
+await until(() => lq.items.length === 1);
+out.afterDelete = lq.items.map((r: any) => r.name);
+a._ws.close();                                  // drop the connection
+await sleep(50);
+await b.api.rooms.create({ name: "missed while offline" });
+await until(() => lq.items.some((r: any) => r.name === "missed while offline"));
+out.afterReconnect = lq.items.map((r: any) => r.name);
+out.reconnects = a.reconnects; out.kinds = kinds;
+await lq.close(); a.close(); b.close();
+console.log(JSON.stringify(out));
+"""
+
+
+@pytest.mark.skipif(NODE is None, reason="node not installed")
+async def test_typescript_live_query_end_to_end_in_node(rust, tmp_path):
+    app = app_with_tokens()
+    (tmp_path / "client.ts").write_text(codegen.generate_ts(app.schema()))
+    (tmp_path / "live.ts").write_text(LIVE_NODE_SCRIPT)
+    async with rust(app) as srv:
+        r = await asyncio.to_thread(
+            subprocess.run, [NODE, "live.ts", srv.url], cwd=tmp_path, capture_output=True, text=True, timeout=60
+        )
+    assert r.returncode == 0, r.stderr[-1500:]
+    out = json.loads(r.stdout.strip().splitlines()[-1])
+    assert out["snapshot"] == ["first"] and out["afterCreate"] == ["second", "first"]
+    assert out["afterDelete"] == ["first"]
+    assert out["afterReconnect"] == ["missed while offline", "first"]  # resynced from a fresh snapshot
+    assert out["reconnects"] == 1 and out["kinds"][0] == "snapshot" and "diff" in out["kinds"]
+
+
 @pytest.mark.skipif(NODE is None or shutil.which("npx") is None, reason="node/npx not installed")
 def test_generated_typescript_passes_tsc_strict(tmp_path):
     (tmp_path / "client.ts").write_text(codegen.generate_ts(app_with_tokens().schema()))

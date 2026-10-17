@@ -69,6 +69,8 @@ python manage.py wsx run --workers 4            # Rust gateway + 4 Python worker
 * ✅ **Also available**: `@app.on("method")` functions with typed-parameter injection (`msgspec.Struct`, `Depends`),
   `APIView` with `get/post/...`, `Response(data, meta=...)`, `Raw(...)` for any frame shape, `envelope=False`, streaming
   handlers (`async def` generators), batches, cancellation.
+* ✅ **Live queries**: `rooms.query` returns a snapshot, then diffs (added/updated/removed/order) as rows enter, change or
+  leave a filtered window, re-checked against the user's permissions and scope on every refresh, across workers.
 * ✅ **Realtime**: topics with gateway-assigned sequence numbers, `sys.resume` replay, ephemeral events (`emit`),
   presence counts, `wsx.publish(...)` from any process, signal-forwarded events for writes made outside wsx.
 * ✅ **Django**: ORM backend with real transactions across `await`s, no N+1 on declared fields, session-cookie and JWT
@@ -113,7 +115,6 @@ processes do 2.2x the work of one on CPU-bound handlers. The page also lists wha
 
 Discussed in the design, absent from the code (so please do not rely on them):
 
-* Live queries (`watch(filter=...)` with initial snapshot and diffs).
 * `permessage-deflate` in the gateway, and multi-host gateways. (TLS is built in: `--tls-cert/--tls-key`.)
 * A multi-threaded worker mode. `wsx._core` is built `gil_used = false` and the whole suite passes on free-threaded
   Python 3.14t, but a worker is still one asyncio thread (parallelism comes from processes). Wheels and a PyPI

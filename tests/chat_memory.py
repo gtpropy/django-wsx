@@ -117,7 +117,7 @@ class Messages(Resource[Message], parent=Rooms):
     def updating(self, obj: Message):
         obj.edited = True
 
-    @action(rate=Rate("5/sec"))
+    @action(rate=Rate("5/sec"), changes=False)
     async def typing(self, room: Room, user: User):
         await self.emit(room, "typing", user=user.id)
 

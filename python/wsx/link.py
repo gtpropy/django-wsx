@@ -18,6 +18,7 @@ class Kind:
     FRAME = 0x02
     CLOSED = 0x03
     QUERY_RES = 0x04
+    EVENT = 0x06  # a topic this worker listens to was published to
     PONG = 0x0F
     # worker -> gateway
     SEND = 0x10

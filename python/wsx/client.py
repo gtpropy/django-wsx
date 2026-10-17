@@ -27,7 +27,7 @@ import msgspec
 
 from .remote import AttrDict, RemoteError, wrap
 
-__all__ = ["Client", "connect", "RemoteError"]
+__all__ = ["Client", "LiveQuery", "connect", "RemoteError"]
 
 _enc = msgspec.json.Encoder()
 _dec = msgspec.json.Decoder()
@@ -84,6 +84,92 @@ class EventStream:
         self._q.put_nowait(None)
 
 
+class LiveQuery:
+    """A server-side query kept up to date on the client: ``items`` always mirrors the query result.
+
+        lq = await ws.query("rooms", filter={"private": False}, limit=20)
+        lq.items                       # current rows, in query order
+        async for _ in lq.changes():   # wakes after each applied diff
+            render(lq.items)
+    """
+
+    def __init__(self, client: "Client", resource: str, params: dict[str, Any]) -> None:
+        self._client, self.resource, self.params = client, resource, params
+        self.qid = ""
+        self.topic = ""
+        self._map: dict[Any, AttrDict] = {}
+        self._order: list[Any] = []
+        self._changes: asyncio.Queue[str] = asyncio.Queue()
+        self._stream: EventStream | None = None
+        self._task: asyncio.Task[None] | None = None
+        self.closed_error: AttrDict | None = None
+
+    @property
+    def items(self) -> list[AttrDict]:
+        return [self._map[pk] for pk in self._order if pk in self._map]
+
+    async def _start(self) -> None:
+        stream = self._client.events()  # open before the call so no diff can slip past
+        try:
+            res = await self._client.call(f"{self.resource}.query", **self.params)
+        except BaseException:
+            stream.close()
+            raise
+        self.qid, self.topic = res["query"], res["topic"]
+        self._order = list(res["order"])
+        self._map = dict(zip(self._order, res["items"], strict=True))
+        stream._retopic(self.topic)
+        if self._stream is not None:
+            self._stream.close()
+        self._stream = stream
+        if self._task is None or self._task.done():
+            self._task = asyncio.create_task(self._pump())
+        self._changes.put_nowait("snapshot")
+
+    async def _pump(self) -> None:
+        while True:
+            stream = self._stream
+            if stream is None:
+                return
+            try:
+                ev = await stream.__anext__()
+            except StopAsyncIteration:
+                if self._stream is not stream and not self._client._closed:
+                    continue  # a resync replaced the stream: carry on with the new one
+                return
+            if ev.event.endswith(".closed"):
+                self.closed_error = ev.data.error
+                self._changes.put_nowait("closed")
+                return
+            d = ev.data
+            for pk in d.removed:
+                self._map.pop(pk, None)
+            for u in [*d.updated, *d.added]:
+                self._map[u.pk] = u.item
+            self._order = list(d.order)
+            self._changes.put_nowait("diff")
+
+    async def changes(self) -> AsyncIterator[str]:
+        """Yield ``"snapshot"``, ``"diff"`` or ``"closed"`` each time ``items`` changes."""
+        while True:
+            kind = await self._changes.get()
+            yield kind
+            if kind == "closed":
+                return
+
+    async def next_change(self, timeout: float | None = None) -> str:
+        return await asyncio.wait_for(self._changes.get(), timeout)
+
+    async def close(self) -> None:
+        self._client._live.discard(self)
+        if self._task:
+            self._task.cancel()
+        if self._stream:
+            self._stream.close()
+        with contextlib.suppress(Exception):
+            await self._client.call(f"{self.resource}.unquery", query=self.qid)
+
+
 class _Proxy:
     def __init__(self, client: "Client", prefix: str) -> None:
         self._c, self._p = client, prefix
@@ -130,6 +216,7 @@ class Client:
         self._closed = False
         self.reconnects = 0
         self._restoring: asyncio.Task[None] | None = None
+        self._live: set[LiveQuery] = set()
 
     # ---------------------------------------------------------------- lifecycle
     async def __aenter__(self) -> "Client":
@@ -234,6 +321,8 @@ class Client:
                 topics = {t: s for t, s in self._seq.items() if t in self._subs}
                 if topics:
                     await self._call_raw("sys.resume", {"topics": topics})
+            for lq in list(self._live):  # live queries have no replay: start them over from a fresh snapshot
+                await lq._start()
         except Exception:
             pass
 
@@ -311,6 +400,13 @@ class Client:
         self._seq.setdefault(topic, res.get("seq", 0))
         stream._retopic(topic)
         return stream
+
+    async def query(self, resource: str, **params: Any) -> LiveQuery:
+        """Open a live query over ``resource`` (see ``LiveQuery``)."""
+        lq = LiveQuery(self, resource, params)
+        await lq._start()
+        self._live.add(lq)
+        return lq
 
     async def subscribe(self, topic: str) -> EventStream:
         """Join a declared channel (``sys.subscribe``)."""

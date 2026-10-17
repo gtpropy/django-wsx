@@ -141,6 +141,7 @@ class WSX:
         self._compiled: dict[type, Any] = {}
         self.schema_defs: dict[str, Any] = {}
         self.title = "wsx app"
+        self._live_queries: Any = None
         self.playground = False  # dev only: the reference gateway serves /_wsx/ when True
         self.version = "0"
         self._plans: dict[Callable[..., Any], inject.Plan] = {}
@@ -296,6 +297,8 @@ class WSX:
         for task in list(conn.inflight.values()):
             task.cancel()
         self.pubsub.drop(conn)
+        if self._live_queries is not None:
+            self._live_queries.drop_conn(conn)
         self.limiter.discard(f"c{conn.id}")
         for fn in self._on_disconnect:
             try:
@@ -555,6 +558,15 @@ class WSX:
         if obj is None:
             raise NotFound(f"{tp.__name__} not found")
         return obj
+
+    @property
+    def live_queries(self) -> Any:
+        """The per-worker live-query manager (created on first use)."""
+        if self._live_queries is None:
+            from .livequery import LiveQueries
+
+            self._live_queries = LiveQueries(self)
+        return self._live_queries
 
     # ------------------------------------------------------------------ schema
     def schema(self) -> dict[str, Any]:

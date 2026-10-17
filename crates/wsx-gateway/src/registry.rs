@@ -112,6 +112,8 @@ impl Drop for Admission {
 
 struct Topic {
     subs: HashMap<u64, Arc<ConnCore>>,
+    /// Workers that asked to be told when this topic is published to (live-query invalidation).
+    listeners: HashMap<u64, Arc<Worker>>,
     state: TopicState,
 }
 
@@ -284,6 +286,7 @@ impl Registry {
         let mut shard = self.topic_shard(topic).lock().unwrap();
         let t = shard.entry(topic.to_owned()).or_insert_with(|| Topic {
             subs: HashMap::new(),
+            listeners: HashMap::new(),
             state: TopicState::new(self.replay),
         });
         t.subs.insert(core.id, core.clone());
@@ -299,6 +302,32 @@ impl Registry {
         let mut shard = self.topic_shard(topic).lock().unwrap();
         if let Some(t) = shard.get_mut(topic) {
             t.subs.remove(&id);
+        }
+    }
+
+    /// A worker (not a client connection) wants a notification whenever `topic` is published to.
+    pub fn listen(&self, worker: &Arc<Worker>, topic: &str) {
+        let mut shard = self.topic_shard(topic).lock().unwrap();
+        let t = shard.entry(topic.to_owned()).or_insert_with(|| Topic {
+            subs: HashMap::new(),
+            listeners: HashMap::new(),
+            state: TopicState::new(self.replay),
+        });
+        t.listeners.insert(worker.id, worker.clone());
+    }
+
+    pub fn unlisten(&self, worker_id: u64, topic: &str) {
+        if let Some(t) = self.topic_shard(topic).lock().unwrap().get_mut(topic) {
+            t.listeners.remove(&worker_id);
+        }
+    }
+
+    /// Forget every listener belonging to a worker that went away.
+    pub fn drop_listeners(&self, worker_id: u64) {
+        for shard in &self.topics {
+            for t in shard.lock().unwrap().values_mut() {
+                t.listeners.remove(&worker_id);
+            }
         }
     }
 
@@ -343,6 +372,7 @@ impl Registry {
         }
         let t = shard.entry(topic.to_owned()).or_insert_with(|| Topic {
             subs: HashMap::new(),
+            listeners: HashMap::new(),
             state: TopicState::new(self.replay),
         });
         let seq = t.state.next(log);
@@ -351,6 +381,20 @@ impl Registry {
         for (id, c) in &t.subs {
             if Some(*id) != exclude {
                 c.push(Out::Frame(frame.clone()));
+            }
+        }
+        if !t.listeners.is_empty() {
+            let mut note = Vec::with_capacity(2 + topic.len());
+            note.extend_from_slice(&(topic.len() as u16).to_ne_bytes());
+            note.extend_from_slice(topic.as_bytes());
+            let note = Bytes::from(note);
+            for w in t.listeners.values() {
+                // best effort: a full link queue means the worker is behind; it refreshes on a timer anyway
+                let _ = w.tx.try_send(Outgoing::new(
+                    wsx_core::record::kind::EVENT,
+                    0,
+                    note.clone(),
+                ));
             }
         }
         seq
@@ -424,6 +468,27 @@ mod tests {
         drop(g1);
         assert!(reg.admit(b, 3, 2).is_some(), "slot released");
         assert!(reg.admit(a, 100, 0).is_some(), "0 means no per-ip limit");
+    }
+
+    #[test]
+    fn listening_workers_are_notified_of_publishes_without_the_frame() {
+        let reg = Registry::new(8, 100);
+        let (tx, mut rx) = mpsc::channel(8);
+        let w = reg.add_worker(tx);
+        reg.listen(&w, "lq.rooms");
+        reg.publish("lq.rooms", "changed", b"{}", false, None);
+        let note = rx.try_recv().expect("notification");
+        assert_eq!(note.kind, wsx_core::record::kind::EVENT);
+        assert_eq!(&note.payload[2..], b"lq.rooms");
+        reg.publish("other", "x", b"{}", false, None);
+        assert!(rx.try_recv().is_err(), "other topics are not forwarded");
+        reg.unlisten(w.id, "lq.rooms");
+        reg.publish("lq.rooms", "changed", b"{}", false, None);
+        assert!(rx.try_recv().is_err());
+        reg.listen(&w, "lq.rooms");
+        reg.drop_listeners(w.id);
+        reg.publish("lq.rooms", "changed", b"{}", false, None);
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

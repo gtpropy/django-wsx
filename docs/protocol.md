@@ -72,6 +72,24 @@ Tokens are sent in `sys.auth`, never in the URL.
 * Events carry per-topic `seq`. The gateway keeps a bounded replay log per topic for `sys.resume`;
   if the requested seq is no longer buffered the topic is reported in `gaps`.
 
+### Live queries
+
+`<resource>.query` (for resources with `live`) returns a snapshot and then pushes diffs:
+
+```
+-> {"id": 1, "method": "rooms.query", "params": {"filter": {"private": false}, "order": "-id", "limit": 20}}
+<- {"id": 1, "result": {"query": "9f3a", "topic": "query:9f3a", "items": [...], "order": [7, 3, 1]}}
+<- {"event": "rooms.diff", "topic": "query:9f3a", "seq": 1,
+    "data": {"query": "9f3a", "added": [{"pk": 7, "item": {...}}], "updated": [{"pk": 3, "item": {...}}],
+             "removed": [5], "order": [7, 3, 1]}}
+<- {"event": "rooms.closed", ...}      # permission or parent visibility was lost: the query ended
+-> {"method": "rooms.unquery", "params": {"query": "9f3a"}}
+```
+
+Parameters are those of `list` minus `cursor`. The query is re-run **as the subscribing user** on every
+refresh, so permissions and row scope hold continuously. Diffs carry `seq` per query but there is no replay: after
+a reconnect, clients take a fresh snapshot (the bundled clients do this automatically).
+
 ### Other wire formats
 
 The JSON-RPC shape above is the default. An app can speak a different one with a `Protocol` subclass:
@@ -124,7 +142,7 @@ Unix socket they are packed back to back.
 |---|---|---|
 | 0x10 | SEND | frame bytes to deliver to `conn_id` |
 | 0x11 | CLOSE | JSON `{code, reason}`: close `conn_id` |
-| 0x12 | SUBSCRIBE | topic (UTF-8) |
+| 0x12 | SUBSCRIBE | topic (UTF-8). With `conn_id = 0` the *worker* listens to the topic (it receives `EVENT` records) |
 | 0x13 | UNSUBSCRIBE | topic |
 | 0x14 | PUBLISH | `u8 pflags (bit0 = log, bit1 = exclude), u64 exclude_conn, u16 topic_len, topic, u16 event_len, event, data (JSON)`; the gateway assigns `seq` and builds the event frame |
 | 0x15 | AUTHED | empty: `conn_id` finished authenticating (stops the auth timeout) |

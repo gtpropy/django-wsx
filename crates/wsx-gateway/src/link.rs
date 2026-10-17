@@ -261,6 +261,7 @@ async fn finish<'a>(
 ) {
     let _ = stop.send(true);
     reg.remove_worker(worker.id);
+    reg.drop_listeners(worker.id);
     reg.close_worker_conns(worker.id, 1012);
     for t in tasks {
         t.abort();
@@ -509,6 +510,20 @@ async fn dispatch(rec: Record, reg: &Arc<Registry>, worker: &Arc<Worker>) {
                 return;
             }
             reg.publish(&p.topic, &p.event, &p.data, p.log, p.exclude);
+        }
+        kind::SUBSCRIBE | kind::UNSUBSCRIBE if rec.conn == 0 => {
+            // conn 0 means the worker itself is listening (live queries), not a client connection
+            let Ok(topic) = std::str::from_utf8(&rec.payload) else {
+                return;
+            };
+            if topic.is_empty() || topic.len() > MAX_TOPIC {
+                return;
+            }
+            if rec.kind == kind::SUBSCRIBE {
+                reg.listen(worker, topic);
+            } else {
+                reg.unlisten(worker.id, topic);
+            }
         }
         kind::SEND | kind::CLOSE | kind::SUBSCRIBE | kind::UNSUBSCRIBE | kind::AUTHED => {
             let Some(core) = reg.conn(rec.conn) else {

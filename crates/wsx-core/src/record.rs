@@ -14,6 +14,8 @@ pub mod kind {
     pub const FRAME: u8 = 0x02;
     pub const CLOSED: u8 = 0x03;
     pub const QUERY_RES: u8 = 0x04;
+    /// A topic the worker listens to was published to: payload is `u16 topic_len, topic` (no frame).
+    pub const EVENT: u8 = 0x06;
     pub const PONG: u8 = 0x0F;
     // worker -> gateway
     pub const SEND: u8 = 0x10;

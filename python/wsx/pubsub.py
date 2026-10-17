@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict, deque
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from .protocol import JSON_RPC, Protocol
@@ -22,6 +23,7 @@ class PubSub:
         self.protocol = protocol
         self.replay_size = replay
         self.max_topics = max_topics
+        self._listeners: dict[str, list[Callable[[str], Any]]] = {}
         self._subs: dict[str, set[Conn]] = {}
         self._seq: dict[str, int] = {}
         self._log: OrderedDict[str, deque[tuple[int, bytes]]] = OrderedDict()
@@ -41,6 +43,15 @@ class PubSub:
     def drop(self, conn: "Conn") -> None:
         for topic in list(conn.topics):
             self.unsubscribe(conn, topic)
+
+    def listen(self, topic: str, callback: Callable[[str], Any]) -> None:
+        """Call ``callback(topic)`` whenever ``topic`` is published to (no frame: just a notification)."""
+        self._listeners.setdefault(topic, []).append(callback)
+
+    def unlisten(self, topic: str, callback: Callable[[str], Any]) -> None:
+        cbs = self._listeners.get(topic, [])
+        if callback in cbs:
+            cbs.remove(callback)
 
     async def count(self, topic: str) -> int:
         return len(self._subs.get(topic, ()))
@@ -67,6 +78,8 @@ class PubSub:
         for conn in tuple(self._subs.get(topic, ())):
             if conn is not exclude:
                 conn.enqueue(frame)
+        for cb in tuple(self._listeners.get(topic, ())):
+            cb(topic)
         return seq
 
     def replay(self, topic: str, after: int) -> list[bytes] | None:
