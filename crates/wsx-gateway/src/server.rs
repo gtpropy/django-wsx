@@ -182,6 +182,11 @@ fn handle_upgrade(
     cfg: &Config,
     slot: &UpgradeSlot,
 ) -> Response<Empty<Bytes>> {
+    if let Some(path) = &cfg.path {
+        if req.uri().path() != path {
+            return status(404);
+        }
+    }
     if let Some(allowed) = &cfg.origins {
         let origin = req.headers().get("origin").and_then(|v| v.to_str().ok());
         match origin {

@@ -44,6 +44,9 @@ def make_asgi(app: Any) -> Callable[..., Any]:
             return
 
         await receive()  # websocket.connect
+        if app.path is not None and scope.get("path") != app.path:
+            await send({"type": "websocket.close", "code": 4404, "reason": "unknown_route"})
+            return
         if not _origin_ok(app, scope):
             await send({"type": "websocket.close", "code": 4403, "reason": "origin_not_allowed"})
             return

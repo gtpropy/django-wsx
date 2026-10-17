@@ -59,7 +59,7 @@ def build() -> Any:
     """Create the ``WSX`` app from ``settings.WSX``. Used by workers: ``wsx run wsx.contrib.django:build``.
 
     Settings (all optional): ``RESOURCES`` (modules; default: every installed app's ``ws`` module),
-    ``AUTH``, ``ORIGINS``, ``REQUIRE_ORIGIN``, ``SECRET``, ``DB_LANES``, ``OPTIONS`` (extra ``WSX(...)`` kwargs).
+    ``AUTH``, ``ORIGINS``, ``REQUIRE_ORIGIN``, ``PATH`` (URL the gateway accepts upgrades on), ``SECRET``, ``DB_LANES``, ``OPTIONS`` (extra ``WSX(...)`` kwargs).
     """
     import django
     from django.conf import settings
@@ -75,6 +75,7 @@ def build() -> Any:
         auth=[_auth(a) for a in cfg.get("AUTH", [])],
         origins=cfg.get("ORIGINS"),
         require_origin=cfg.get("REQUIRE_ORIGIN", False),
+        path=cfg.get("PATH"),
         secret=secret,
         **cfg.get("OPTIONS", {}),
     )

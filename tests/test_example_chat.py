@@ -77,7 +77,7 @@ async def chat(tmp_path):
         CHAT_ORIGINS=f"http://localhost:{http_port}",
         WSX_GATEWAY_SOCKET=sock,
         WSX_LINK_TOKEN="chat-test-link-token-0123456789",
-        WSX_PUBLIC_URL=f"ws://localhost:{ws_port}/",
+        WSX_PUBLIC_URL=f"ws://localhost:{ws_port}/ws/",
     )
     manage = [sys.executable, "manage.py"]
     mig = await asyncio.create_subprocess_exec(*manage, "migrate", "-v0", cwd=CHAT, env=env)
@@ -115,7 +115,7 @@ async def chat(tmp_path):
         except Exception:
             await asyncio.sleep(0.1)
     c = type("Chat", (), {})()
-    c.base, c.ws_url, c.origin = base, f"ws://localhost:{ws_port}/", base
+    c.base, c.ws_url, c.origin = base, f"ws://localhost:{ws_port}/ws/", base
     yield c
     for p in (web, gw):
         p.send_signal(signal.SIGTERM)
@@ -242,3 +242,21 @@ async def test_socket_needs_a_login_and_an_allowed_origin(chat):
         ) as bad:
             await asyncio.wait_for(bad.recv(), 5)
     assert "403" in str(e.value) or isinstance(e.value, ConnectionClosed)
+
+
+async def test_the_websocket_url_is_declared_and_enforced(chat):
+    import urllib.error
+
+    # Django knows the URL (urls.py) and explains it when plain HTTP reaches it
+    def http_get():
+        try:
+            build_opener().open(chat.base + "/ws/")
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read())["connect"]
+
+    code, connect_url = await asyncio.to_thread(http_get)
+    assert code == 426 and connect_url.endswith("/ws/")
+    # the gateway only upgrades on that path
+    with pytest.raises(Exception):  # noqa: B017
+        async with connect(chat.ws_url.removesuffix("ws/"), origin=chat.origin):
+            pass

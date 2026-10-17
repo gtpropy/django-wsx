@@ -53,6 +53,8 @@ def gateway_args(app: Any, listen: str, sock: str, extra: list[str]) -> list[str
         args += ["--origins", ",".join(sorted(app.origins))]
     if app.require_origin:
         args.append("--require-origin")
+    if getattr(app, "path", None):
+        args += ["--path", app.path]
     return args + extra
 
 

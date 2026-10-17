@@ -134,3 +134,24 @@ async def test_large_but_allowed_payloads_roundtrip(serve):
             await ws.send(json.dumps({"id": i, "method": "echo", "params": {"text": blob}}))
         got = [json.loads(await asyncio.wait_for(ws.recv(), 5)) for _ in range(5)]
         assert all(g["result"] == blob for g in got)
+
+
+async def test_upgrades_are_only_accepted_on_the_declared_path(serve):
+    app = make_app()
+    app.path = "/ws/"
+    async with serve(app) as srv:
+        base = srv.url.rstrip("/")
+        async with connect(base + "/ws/") as ok:
+            assert json.loads(await ok.recv())["event"] == "sys.hello"
+        for wrong in ("/", "/ws", "/ws/x", "/other/"):
+            with pytest.raises((InvalidStatus, ConnectionClosed)):
+                async with connect(base + wrong) as ws:
+                    await asyncio.wait_for(ws.recv(), 3)
+
+
+def test_path_must_look_like_a_path():
+    from wsx import WSX
+
+    for bad in ("ws", "/ws?x=1", "/ws#f"):
+        with pytest.raises(ValueError):
+            WSX(path=bad)

@@ -11,6 +11,7 @@ pub struct Config {
     pub link_token: String,
     pub origins: Option<Vec<String>>,
     pub require_origin: bool,
+    pub path: Option<String>,
     pub max_frame: usize,
     pub auth_timeout: Duration,
     pub conn_rate: Option<Rate>,
@@ -39,6 +40,7 @@ impl Default for Config {
             link_token: String::new(),
             origins: None,
             require_origin: false,
+            path: None,
             max_frame: 64 * 1024,
             auth_timeout: Duration::from_secs(20),
             conn_rate: Rate::parse("100/sec"),
@@ -68,6 +70,7 @@ wsx-gateway [options]
   --link-token TOKEN     shared secret workers must present  (or env WSX_LINK_TOKEN, required)
   --origins A,B          allowed Origin values               (any)
   --require-origin       reject connections without Origin
+  --path PATH            only accept WebSocket upgrades on this URL path, e.g. /ws/ (any)
   --max-frame BYTES      max client frame                    (65536)
   --auth-timeout SECS    close unauthenticated sockets       (20)
   --conn-rate N/UNIT     per-connection call rate, or 'off'  (100/sec)
@@ -123,6 +126,13 @@ impl Config {
                     c.origins = Some(val(&a)?.split(',').map(|s| s.trim().to_owned()).collect())
                 }
                 "--require-origin" => c.require_origin = true,
+                "--path" => {
+                    let p = val(&a)?;
+                    if !p.starts_with('/') || p.contains(['?', '#']) {
+                        return Err("--path: must start with / and have no query".into());
+                    }
+                    c.path = Some(p);
+                }
                 "--max-frame" => {
                     c.max_frame = val(&a)?.parse().map_err(|e| format!("--max-frame: {e}"))?
                 }

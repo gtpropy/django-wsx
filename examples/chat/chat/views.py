@@ -27,6 +27,18 @@ class Index(TemplateView):
         return super().get_context_data(wsx_url=settings.WSX_PUBLIC_URL, **kw)
 
 
+def websocket_info(request):
+    """`/ws/` is the WebSocket endpoint. The wsx gateway serves it (a reverse proxy routes this path there in
+    production, so Django never sees it); a plain HTTP hit that reaches Django gets an explanation."""
+    from django.conf import settings
+    from django.http import JsonResponse
+
+    return JsonResponse(
+        {"detail": "This URL speaks WebSocket (wsx), served by the gateway.", "connect": settings.WSX_PUBLIC_URL},
+        status=426,  # (WSGI forbids the Upgrade header RFC 9110 asks for here)
+    )
+
+
 class RoomViewSet(viewsets.ModelViewSet):
     serializer_class = RoomSerializer
 

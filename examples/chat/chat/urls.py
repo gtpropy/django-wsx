@@ -8,6 +8,7 @@ router.register("rooms", views.RoomViewSet, basename="room")
 
 urlpatterns = [
     path("", views.Index.as_view()),
+    path("ws/", views.websocket_info, name="websocket"),  # the realtime endpoint; see views.websocket_info
     path("api/", include(router.urls)),
     path("api/rooms/<int:room_pk>/messages/", views.RoomMessages.as_view(), name="room-messages"),
     path("api/register/", views.Register.as_view()),

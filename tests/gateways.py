@@ -78,6 +78,8 @@ class RustGateway:
         ]
         if a.origins is not None:
             args += ["--origins", ",".join(sorted(a.origins))]
+        if a.path is not None:
+            args += ["--path", a.path]
         if a.require_origin:
             args += ["--require-origin"]
         return args + self.extra

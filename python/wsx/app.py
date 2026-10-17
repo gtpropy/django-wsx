@@ -104,7 +104,11 @@ class WSX:
         idempotency_ttl: float = 300.0,
         max_result: int = 512 * 1024,
         protocol: Protocol | None = None,
+        path: str | None = None,
     ) -> None:
+        if path is not None and (not path.startswith("/") or "?" in path or "#" in path):
+            raise ValueError("path must start with '/' and contain no query, e.g. WSX(path='/ws/')")
+        self.path = path  # None: upgrades are accepted on any URL
         self.protocol = protocol or JSON_RPC
         self.backend = db
         if db is not None:
