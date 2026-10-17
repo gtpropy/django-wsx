@@ -24,11 +24,14 @@ class Command(BaseCommand):
         parser.add_argument("--tls-cert", help="serve wss:// with this PEM certificate chain")
         parser.add_argument("--tls-key", help="the matching PEM private key")
         parser.add_argument("--tls-min-13", action="store_true", help="refuse TLS 1.2")
+        parser.add_argument("--compress", action="store_true", help="negotiate permessage-deflate with clients that offer it")
+        parser.add_argument("--compress-level", type=int, choices=range(1, 10), metavar="1..9", help="deflate level (default 1)")
 
     def handle(self, *args: object, **o: object) -> None:
         ns = argparse.Namespace(
             app="wsx.contrib.django:build", host=o["host"], port=o["port"], workers=o["workers"], threads=o["threads"],
             transport=o["transport"], gateway=o["gateway"], gateway_arg=None, socket=o["socket"],
             tls_cert=o["tls_cert"], tls_key=o["tls_key"], tls_min_13=o["tls_min_13"],
+            compress=o["compress"], compress_level=o["compress_level"],
         )
         raise SystemExit(Supervisor(ns).run())

@@ -107,14 +107,16 @@ class RustGateway:
 
     async def stop_worker(self):
         if self.worker_task:
+            # Drop the link first: cancelling alone lets the worker's own teardown race a clean CLOSE 1000
+            # ahead of the EOF, and a *dead* worker must look like EOF to the gateway.
+            wl = getattr(self.app, "worker_link", None)
+            if wl and wl._writer:
+                wl._writer.transport.abort()
             self.worker_task.cancel()
             try:
                 await self.worker_task
             except (asyncio.CancelledError, Exception):
                 pass
-            wl = getattr(self.app, "worker_link", None)
-            if wl and wl._writer:
-                wl._writer.close()
 
     async def __aexit__(self, *exc):
         await self.stop_worker()

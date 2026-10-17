@@ -26,6 +26,9 @@ pub struct Config {
     pub max_conns_per_ip: usize,
     pub tls: Option<crate::tls::TlsSettings>,
     pub cluster: Option<crate::cluster::ClusterConfig>,
+    pub compress: bool,
+    pub compress_level: u8,
+    pub compress_context_takeover: bool,
 }
 
 impl Default for Config {
@@ -51,6 +54,9 @@ impl Default for Config {
             max_conns_per_ip: 0,
             tls: None,
             cluster: None,
+            compress: false,
+            compress_level: 1,
+            compress_context_takeover: false,
         }
     }
 }
@@ -75,6 +81,9 @@ wsx-gateway [options]
   --tls-cert PATH        serve wss:// with this PEM certificate chain (SIGHUP reloads it)
   --tls-key PATH         the matching PEM private key
   --tls-min-13           refuse TLS 1.2
+  --compress             negotiate permessage-deflate with clients that offer it
+  --compress-level N     deflate level 1 (fast) .. 9 (small)               (1)
+  --compress-context-takeover  keep the compression window between messages (smaller, riskier)
   --node N               this gateway's id in a cluster (0-based)
   --cluster A0,A1,...    peer addresses indexed by node id; gateways then act as one
   --cluster-listen ADDR  where peers connect (default: this node's entry in --cluster)
@@ -130,6 +139,15 @@ impl Config {
                 "--replay" => c.replay = val(&a)?.parse().map_err(|e| format!("--replay: {e}"))?,
                 "--write-timeout" => c.write_timeout = secs(&val(&a)?)?,
                 "--idle-timeout" => c.idle_timeout = secs(&val(&a)?)?,
+                "--compress" => c.compress = true,
+                "--compress-level" => {
+                    c.compress_level = val(&a)?
+                        .parse()
+                        .ok()
+                        .filter(|n| (1..=9).contains(n))
+                        .ok_or("--compress-level: use 1..9")?
+                }
+                "--compress-context-takeover" => c.compress_context_takeover = true,
                 "--tls-cert" => tls_cert = Some(val(&a)?),
                 "--tls-key" => tls_key = Some(val(&a)?),
                 "--tls-min-13" => tls_min13 = true,

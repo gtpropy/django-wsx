@@ -115,6 +115,12 @@ MessagePack (map keys must be strings). The gateway transcodes at the edge, so w
 ever see JSON; a JSON client and a MessagePack client can share a topic. Text frames on such a connection close it
 with `1003`, undecodable frames with `1007`. `wsx.json` is accepted and is the default.
 
+### Compression
+
+When the gateway runs with `--compress` and the client offers `permessage-deflate`, frames are deflated per message
+(`server_no_context_takeover; client_no_context_takeover` unless `--compress-context-takeover`). Nothing changes in
+the message structure, and compressed and plain clients can share a topic. Size limits apply after inflating.
+
 ## 2. Link protocol (gateway <-> worker)
 
 Records are the same on every transport. Header (16 bytes, native endian):

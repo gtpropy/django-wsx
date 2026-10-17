@@ -8,19 +8,22 @@ use std::task::{Context, Poll};
 use std::time::Instant;
 
 use bytes::Bytes;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::SinkExt;
+use http_body_util::Empty;
+use hyper::body::Incoming;
+use hyper::header::HeaderValue;
+use hyper::service::service_fn;
+use hyper::{Request, Response};
+use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, UnixListener};
-use tokio::sync::mpsc;
-use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
-use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
-use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
-use tokio_tungstenite::tungstenite::{http, Error as WsError, Message, Utf8Bytes};
-use tokio_tungstenite::{accept_hdr_async_with_config, WebSocketStream};
+use tokio::sync::{mpsc, oneshot};
 use wsx_core::limits::{Bucket, Rate};
 use wsx_core::peek::{peek_with, Peek};
 use wsx_core::record::kind;
 use wsx_core::template::Spec;
+use yawc::close::CloseCode;
+use yawc::{CompressionLevel, Frame, OpCode, Options, UpgradeFut, WebSocket, WebSocketError};
 
 use crate::config::Config;
 use crate::link;
@@ -138,8 +141,6 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Limited<S> {
     }
 }
 
-type Ws<S> = WebSocketStream<Limited<S>>;
-
 struct ReqInfo {
     msgpack: bool,
     path: String,
@@ -147,22 +148,99 @@ struct ReqInfo {
     headers: Vec<(String, String)>,
 }
 
-fn reject(status: u16, msg: &str) -> ErrorResponse {
-    http::Response::builder()
-        .status(status)
-        .body(Some(msg.to_owned()))
+type UpgradeSlot = Arc<Mutex<Option<oneshot::Sender<(UpgradeFut, ReqInfo)>>>>;
+
+fn status(code: u16) -> Response<Empty<Bytes>> {
+    Response::builder()
+        .status(code)
+        .body(Empty::new())
         .expect("static response")
 }
 
-fn text(b: Bytes) -> Option<Message> {
-    Utf8Bytes::try_from(b).ok().map(Message::Text)
+/// WebSocket limits and (optional) per-message deflate. Compression is off unless asked for, and
+/// without context takeover by default: each message is compressed independently, so one message's
+/// content cannot be probed through the size of another (CRIME/BREACH-style attacks).
+fn ws_options(cfg: &Config) -> Options {
+    let mut o = Options::default()
+        .with_max_payload_read(cfg.max_frame) // applies to the *decompressed* size
+        .with_max_read_buffer(cfg.max_frame.saturating_mul(2))
+        .with_utf8();
+    if cfg.compress {
+        o = o.with_compression_level(CompressionLevel::new(u32::from(cfg.compress_level)));
+        if !cfg.compress_context_takeover {
+            o = o.server_no_context_takeover().client_no_context_takeover();
+        }
+    } else {
+        o = o.without_compression();
+    }
+    o
 }
 
-async fn send_timed<S>(sink: &mut S, m: Message, cfg: &Config) -> Result<(), ()>
+/// The HTTP side of the handshake: Origin policy, subprotocol choice, then the WebSocket upgrade.
+fn handle_upgrade(
+    req: &mut Request<Incoming>,
+    cfg: &Config,
+    slot: &UpgradeSlot,
+) -> Response<Empty<Bytes>> {
+    if let Some(allowed) = &cfg.origins {
+        let origin = req.headers().get("origin").and_then(|v| v.to_str().ok());
+        match origin {
+            Some(o) if allowed.iter().any(|a| a == o) => {}
+            None if !cfg.require_origin => {}
+            _ => return status(403),
+        }
+    }
+    let offered: Vec<String> = req
+        .headers()
+        .get_all("sec-websocket-protocol")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(',').map(|p| p.trim().to_owned()))
+        .collect();
+    let msgpack = offered.iter().any(|p| p == "wsx.msgpack");
+    let info = ReqInfo {
+        msgpack,
+        path: req.uri().path().to_owned(),
+        query: req.uri().query().unwrap_or("").to_owned(),
+        headers: req
+            .headers()
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_owned()))
+            .collect(),
+    };
+    let Ok((mut resp, fut)) = WebSocket::upgrade_with_options(&mut *req, ws_options(cfg)) else {
+        return status(400);
+    };
+    if msgpack {
+        resp.headers_mut().insert(
+            "sec-websocket-protocol",
+            HeaderValue::from_static("wsx.msgpack"),
+        );
+    } else if offered.iter().any(|p| p == "wsx.json") {
+        resp.headers_mut().insert(
+            "sec-websocket-protocol",
+            HeaderValue::from_static("wsx.json"),
+        );
+    }
+    match slot.lock().unwrap().take() {
+        Some(tx) => {
+            let _ = tx.send((fut, info));
+            resp
+        }
+        None => status(400), // one upgrade per connection
+    }
+}
+
+fn text_frame(b: Bytes) -> Option<Frame> {
+    std::str::from_utf8(&b).ok()?;
+    Some(Frame::text(b))
+}
+
+async fn send_timed<S>(ws: &mut WebSocket<S>, f: Frame, cfg: &Config) -> Result<(), ()>
 where
-    S: futures_util::Sink<Message> + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin,
 {
-    match tokio::time::timeout(cfg.write_timeout, sink.send(m)).await {
+    match tokio::time::timeout(cfg.write_timeout, ws.send(f)).await {
         Ok(Ok(())) => Ok(()),
         _ => Err(()),
     }
@@ -188,11 +266,11 @@ fn msgpack_to_json(b: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn encode_for(msgpack: bool, frame: Bytes) -> Option<Message> {
+fn encode_for(msgpack: bool, frame: Bytes) -> Option<Frame> {
     if msgpack {
-        json_to_msgpack(&frame).map(|v| Message::Binary(v.into()))
+        json_to_msgpack(&frame).map(Frame::binary)
     } else {
-        text(frame)
+        text_frame(frame)
     }
 }
 
@@ -205,88 +283,54 @@ async fn conn_task<S>(stream: S, peer: SocketAddr, reg: Arc<Registry>, cfg: Arc<
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let info: Arc<Mutex<Option<ReqInfo>>> = Arc::new(Mutex::new(None));
-    let (info2, cfg2) = (info.clone(), cfg.clone());
-    // The handshake callback's error type is fixed by tungstenite.
-    #[allow(clippy::result_large_err)]
-    let callback = move |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
-        if let Some(allowed) = &cfg2.origins {
-            let origin = req.headers().get("origin").and_then(|v| v.to_str().ok());
-            match origin {
-                Some(o) if allowed.iter().any(|a| a == o) => {}
-                None if !cfg2.require_origin => {}
-                _ => return Err(reject(403, "origin not allowed")),
-            }
-        }
-        let offered: Vec<String> = req
-            .headers()
-            .get_all("sec-websocket-protocol")
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .flat_map(|v| v.split(',').map(|p| p.trim().to_owned()))
-            .collect();
-        let msgpack = offered.iter().any(|p| p == "wsx.msgpack");
-        let mut resp = resp;
-        if msgpack {
-            resp.headers_mut().insert(
-                "sec-websocket-protocol",
-                http::HeaderValue::from_static("wsx.msgpack"),
-            );
-        } else if offered.iter().any(|p| p == "wsx.json") {
-            resp.headers_mut().insert(
-                "sec-websocket-protocol",
-                http::HeaderValue::from_static("wsx.json"),
-            );
-        }
-        *info2.lock().unwrap() = Some(ReqInfo {
-            msgpack,
-            path: req.uri().path().to_owned(),
-            query: req.uri().query().unwrap_or("").to_owned(),
-            headers: req
-                .headers()
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_owned()))
-                .collect(),
-        });
-        Ok(resp)
-    };
-    let ws_cfg = WebSocketConfig::default()
-        .max_message_size(Some(cfg.max_frame))
-        .max_frame_size(Some(cfg.max_frame));
     let open = Arc::new(AtomicBool::new(false));
-    let limited = Limited {
+    let io = TokioIo::new(Limited {
         inner: stream,
         budget: cfg.max_handshake_bytes,
         open: open.clone(),
-    };
-    // A client that never finishes the upgrade (slowloris) or sends an endless header block is dropped.
-    let ws = match tokio::time::timeout(
-        cfg.handshake_timeout,
-        accept_hdr_async_with_config(limited, callback, Some(ws_cfg)),
-    )
-    .await
-    {
-        Ok(Ok(ws)) => ws,
-        _ => return,
-    };
-    open.store(true, Ordering::Relaxed);
-    let Some(info) = info.lock().unwrap().take() else {
+    });
+    let (tx, rx) = oneshot::channel::<(UpgradeFut, ReqInfo)>();
+    let slot: UpgradeSlot = Arc::new(Mutex::new(Some(tx)));
+    let cfg2 = cfg.clone();
+    let service = service_fn(move |mut req: Request<Incoming>| {
+        let (cfg, slot) = (cfg2.clone(), slot.clone());
+        async move { Ok::<_, std::convert::Infallible>(handle_upgrade(&mut req, &cfg, &slot)) }
+    });
+    // hyper parses the request head with a size cap and its own header timeout; the overall
+    // handshake deadline below also covers a client that stalls after the headers.
+    let conn = hyper::server::conn::http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(cfg.handshake_timeout)
+        .max_buf_size(cfg.max_handshake_bytes.max(8192))
+        .serve_connection(io, service)
+        .with_upgrades();
+    let driver = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let Ok(Ok((fut, info))) = tokio::time::timeout(cfg.handshake_timeout, rx).await else {
+        driver.abort();
         return;
     };
+    let Ok(Ok(ws)) = tokio::time::timeout(cfg.handshake_timeout, fut).await else {
+        driver.abort();
+        return;
+    };
+    open.store(true, Ordering::Relaxed);
     run_conn(ws, peer, info, reg, cfg).await;
+    driver.abort();
 }
 
-async fn close_now<S: AsyncRead + AsyncWrite + Unpin>(mut ws: Ws<S>, code: u16, reason: &str) {
-    let _ = ws
-        .close(Some(CloseFrame {
-            code: CloseCode::from(code),
-            reason: reason.into(),
-        }))
-        .await;
+async fn close_now<S: AsyncRead + AsyncWrite + Unpin>(
+    mut ws: WebSocket<S>,
+    code: u16,
+    reason: &str,
+) {
+    let _ = ws.send(Frame::close(CloseCode::from(code), reason)).await;
+    let _ = ws.close().await;
 }
 
 async fn run_conn<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
-    ws: Ws<S>,
+    mut ws: WebSocket<S>,
     peer: SocketAddr,
     info: ReqInfo,
     reg: Arc<Registry>,
@@ -308,7 +352,6 @@ async fn run_conn<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         "headers": info.headers.iter().map(|(k, v)| [k, v]).collect::<Vec<_>>(),
     });
     let connect_rec = Outgoing::new(kind::CONNECT, id, connect.to_string().into_bytes());
-    let (mut sink, mut stream) = ws.split();
     let msgpack = info.msgpack;
     let spec = reg.spec();
 
@@ -316,8 +359,8 @@ async fn run_conn<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         if worker.tx.send(connect_rec).await.is_err() {
             break 'conn Some((1012, "worker_gone".into()));
         }
-        if let Some(m) = encode_for(msgpack, hello) {
-            if send_timed(&mut sink, m, &cfg).await.is_err() {
+        if let Some(f) = encode_for(msgpack, hello) {
+            if send_timed(&mut ws, f, &cfg).await.is_err() {
                 break 'conn None;
             }
         }
@@ -341,44 +384,42 @@ async fn run_conn<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                     Some(Out::Authed) => authed = true,
                     Some(Out::Close(c, r)) => break Some((c, r)),
                     Some(Out::Frame(b)) => {
-                        if let Some(m) = encode_for(msgpack, b) {
-                            if send_timed(&mut sink, m, &cfg).await.is_err() { break None; }
+                        if let Some(f) = encode_for(msgpack, b) {
+                            if send_timed(&mut ws, f, &cfg).await.is_err() { break None; }
                         }
                     }
                 },
                 _ = tick.tick() => {
                     if last_seen.elapsed() > cfg.idle_timeout { break Some((1001, "idle".into())); }
-                    if send_timed(&mut sink, Message::Ping(Bytes::new()), &cfg).await.is_err() { break None; }
+                    if send_timed(&mut ws, Frame::ping(Bytes::new()), &cfg).await.is_err() { break None; }
                 }
-                msg = stream.next() => match msg {
-                    None => break None,
-                    Some(Err(WsError::Capacity(_))) => break Some((1009, "frame_too_large".into())),
-                    Some(Err(_)) => break None,
-                    Some(Ok(m)) => {
+                res = ws.next_frame() => match res {
+                    Err(WebSocketError::FrameTooLarge) => break Some((1009, "frame_too_large".into())),
+                    Err(WebSocketError::InvalidUTF8) => break Some((1007, "invalid_utf8".into())),
+                    Err(_) => break None,
+                    Ok(frame) => {
                         last_seen = Instant::now();
-                        match m {
-                            Message::Text(t) if !msgpack => {
-                                match on_text(t.as_bytes(), &core, &reg, &worker, &cfg, &spec, &mut bucket, authed, auth_required).await {
+                        match frame.opcode() {
+                            OpCode::Text if !msgpack => {
+                                match on_text(frame.payload(), &core, &reg, &worker, &cfg, &spec, &mut bucket, authed, auth_required).await {
                                     Flow::Continue => {}
                                     Flow::Close(c, r) => break Some((c, r.into())),
                                 }
                             }
-                            Message::Binary(b) if msgpack => {
+                            OpCode::Binary if msgpack => {
+                                let b = frame.payload();
                                 if b.len() > cfg.max_frame { break Some((1009, "frame_too_large".into())); }
-                                let Some(json) = msgpack_to_json(&b) else { break Some((1007, "invalid_msgpack".into())); };
+                                let Some(json) = msgpack_to_json(b) else { break Some((1007, "invalid_msgpack".into())); };
                                 match on_text(&json, &core, &reg, &worker, &cfg, &spec, &mut bucket, authed, auth_required).await {
                                     Flow::Continue => {}
                                     Flow::Close(c, r) => break Some((c, r.into())),
                                 }
                             }
-                            Message::Text(_) if msgpack => break Some((1003, "text_not_allowed".into())),
-                            Message::Binary(_) if !authed => break Some((4400, "binary_not_allowed".into())),
-                            Message::Binary(_) => {}
-                            Message::Ping(p) => {
-                                if send_timed(&mut sink, Message::Pong(p), &cfg).await.is_err() { break None; }
-                            }
-                            Message::Close(_) => break None,
-                            _ => {}
+                            OpCode::Text => break Some((1003, "text_not_allowed".into())),
+                            OpCode::Binary if !authed => break Some((4400, "binary_not_allowed".into())),
+                            OpCode::Binary => {}
+                            OpCode::Close => break None,
+                            _ => {} // ping/pong are answered by the library
                         }
                     }
                 },
@@ -397,17 +438,13 @@ async fn run_conn<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         closed.to_string().into_bytes(),
     ));
     if let Some((code, reason)) = close {
-        let frame = CloseFrame {
-            code: CloseCode::from(code),
-            reason: reason.into(),
-        };
         let _ = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            sink.send(Message::Close(Some(frame))),
+            ws.send(Frame::close(CloseCode::from(code), reason)),
         )
         .await;
     }
-    let _ = sink.close().await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), ws.close()).await;
 }
 
 #[allow(clippy::too_many_arguments)]

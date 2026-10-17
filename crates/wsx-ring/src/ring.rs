@@ -748,8 +748,7 @@ mod tests {
     #[test]
     fn wraparound_keeps_payloads_contiguous() {
         let (mut p, mut c) = channel(1024).unwrap();
-        let mut seq = 0u64;
-        for round in 0..2000usize {
+        for (round, seq) in (0..2000usize).zip(0u64..) {
             let len = (round * 37) % 250;
             let payload: Vec<u8> = (0..len).map(|i| (i as u64 + seq) as u8).collect();
             p.push(1, seq, &payload).unwrap();
@@ -757,7 +756,6 @@ mod tests {
             assert_eq!(got.len(), 1);
             assert_eq!(got[0].1, seq);
             assert_eq!(got[0].2, payload);
-            seq += 1;
         }
     }
 

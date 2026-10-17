@@ -82,6 +82,12 @@ class Supervisor:
             extra += ["--tls-cert", self.ns.tls_cert or "", "--tls-key", self.ns.tls_key or ""]
             if getattr(self.ns, "tls_min_13", False):
                 extra.append("--tls-min-13")
+        if getattr(self.ns, "compress", False):
+            extra.append("--compress")
+            if getattr(self.ns, "compress_level", None):
+                extra += ["--compress-level", str(self.ns.compress_level)]
+            if getattr(self.ns, "compress_context_takeover", False):
+                extra.append("--compress-context-takeover")
         for flag in ("node", "cluster", "cluster_cert", "cluster_key", "cluster_ca", "cluster_name"):
             value = getattr(self.ns, flag, None)
             if value is not None:
@@ -188,6 +194,9 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--tls-cert", help="serve wss:// with this PEM certificate chain (SIGHUP the gateway to reload)")
     r.add_argument("--tls-key", help="the matching PEM private key")
     r.add_argument("--tls-min-13", action="store_true", help="refuse TLS 1.2")
+    r.add_argument("--compress", action="store_true", help="negotiate permessage-deflate with clients that offer it")
+    r.add_argument("--compress-level", type=int, choices=range(1, 10), metavar="1..9", help="deflate level (default 1)")
+    r.add_argument("--compress-context-takeover", action="store_true", help="keep the window between messages (smaller, riskier)")
     r.add_argument("--node", type=int, help="this gateway's id in a multi-host cluster")
     r.add_argument("--cluster", help="comma-separated peer addresses indexed by node id")
     r.add_argument("--cluster-token", help="shared secret between gateways (or env WSX_CLUSTER_TOKEN)")

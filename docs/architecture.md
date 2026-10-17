@@ -48,7 +48,7 @@ The record format is the same on both (docs/protocol.md, section 2).
 
 ## Concurrency model
 
-* **Gateway**: tokio multi-thread runtime; one task per connection; sharded locks; no lock is held across an await.
+* **Gateway**: tokio multi-thread runtime; HTTP upgrade by `hyper`, WebSocket framing (incl. optional permessage-deflate) by `yawc`; one task per connection; sharded locks; no lock is held across an await.
 * **Worker**: one asyncio loop (uvloop if installed, eager task factory on 3.12+). Calls on the same method prefix
   run in order per connection; different prefixes run concurrently.
 * **Database (Django)**: blocking ORM calls run on `DB_LANES` single-thread executors. One lane is one thread is one

@@ -113,11 +113,18 @@ Python process and 4-6x with the Rust gateway; fan-out to 1000 subscribers at ~6
 message delivered (the pure-Python gateway: 180 ms; Channels' in-memory layer dropped 95% of messages); and 4 worker
 processes do 2.2x the work of one on CPU-bound handlers. The page also lists what was *not* measured.
 
+## Compression
+
+`wsx run app --compress` (gateway flag `--compress`) negotiates `permessage-deflate` with clients that offer it.
+Off by default. Each message is compressed on its own (no context takeover), at level 1; `--compress-level 1..9`
+and `--compress-context-takeover` change that. Limits apply to the **decompressed** size, so a small frame that
+inflates past `--max-frame` closes the connection with 1009. See [docs/security.md](docs/security.md) before
+enabling it for secrets.
+
 ## Not implemented yet
 
 Discussed in the design, absent from the code (so please do not rely on them):
 
-* `permessage-deflate` in the gateway. (TLS and multi-host gateways are built in.)
 * Linux-only hardening (memfd sealing) was written on macOS and is untested on Linux.
 
 ## Develop

@@ -80,8 +80,13 @@ Reproduce: `cargo +nightly miri test -p wsx-core`;
 * **Signal-forwarded live events** omit `@computed` fields and `online`.
 * **Cookie authentication** is only as safe as your Origin allowlist. Keep it exact.
 * The pure-Python reference gateway is for development and tests, not for load.
-* `permessage-deflate` is not supported.
-* Free-threaded Python (3.14t): `wsx._core` declares `gil_used = false`; the suite passes there (285 passed; the 45
+* **`permessage-deflate` is opt-in (`--compress`).** Compressing attacker-influenced text next to secrets leaks
+  through size (CRIME/BREACH style). The defaults limit that: every message is compressed independently (no
+  context takeover), so a message cannot be probed against earlier traffic. Still avoid echoing secrets next to
+  user-controlled text on a compressed connection. `--max-frame` is enforced on the inflated payload, so
+  decompression bombs close the connection with 1009 (regression-tested). The WebSocket layer is `hyper` + `yawc`
+  (MPL-2.0, compatible with linking from Apache-2.0).
+* Free-threaded Python (3.14t): `wsx._core` declares `gil_used = false`; the suite passes there (298 passed; the 45
   SQLAlchemy-backed tests are skipped because greenlet segfaults on that interpreter). Threaded workers each own
   their app, so application state is not shared; module-level singletons (codecs, current backend, DB executor) are
   per-thread. User code that shares objects between handlers must still be thread-safe under real parallelism.

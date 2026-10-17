@@ -41,13 +41,16 @@ async fn main() {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
             _ = term.recv() => break,
-            _ = hup.recv() => match &handle.tls {
-                Some(tls) => match tls.reload() {
-                    Ok(()) => eprintln!("wsx-gateway: reloaded TLS certificate"),
-                    Err(e) => eprintln!("wsx-gateway: TLS reload failed, keeping the old certificate: {e}"),
-                },
-                None => {}
-            },
+            _ = hup.recv() => {
+                if let Some(tls) = &handle.tls {
+                    match tls.reload() {
+                        Ok(()) => eprintln!("wsx-gateway: reloaded TLS certificate"),
+                        Err(e) => eprintln!(
+                            "wsx-gateway: TLS reload failed, keeping the old certificate: {e}"
+                        ),
+                    }
+                }
+            }
         }
     }
     handle.reg.close_all(1001);
