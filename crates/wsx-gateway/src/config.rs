@@ -24,6 +24,7 @@ pub struct Config {
     pub max_handshake_bytes: usize,
     pub max_conns: usize,
     pub max_conns_per_ip: usize,
+    pub tls: Option<crate::tls::TlsSettings>,
 }
 
 impl Default for Config {
@@ -47,6 +48,7 @@ impl Default for Config {
             max_handshake_bytes: 16 * 1024,
             max_conns: 100_000,
             max_conns_per_ip: 0,
+            tls: None,
         }
     }
 }
@@ -67,7 +69,10 @@ wsx-gateway [options]
   --idle-timeout SECS    close silent peers                  (90)
   --handshake-timeout S  drop clients that never finish the upgrade (10)
   --max-conns N          total connections accepted          (100000)
-  --max-conns-per-ip N   connections per client address, 0=off (0)";
+  --max-conns-per-ip N   connections per client address, 0=off (0)
+  --tls-cert PATH        serve wss:// with this PEM certificate chain (SIGHUP reloads it)
+  --tls-key PATH         the matching PEM private key
+  --tls-min-13           refuse TLS 1.2";
 
 impl Config {
     pub fn from_args<I: IntoIterator<Item = String>>(args: I) -> Result<Config, String> {
@@ -75,6 +80,7 @@ impl Config {
             link_token: std::env::var("WSX_LINK_TOKEN").unwrap_or_default(),
             ..Config::default()
         };
+        let (mut tls_cert, mut tls_key, mut tls_min13) = (None, None, false);
         let mut it = args.into_iter();
         while let Some(a) = it.next() {
             let mut val = |name: &str| it.next().ok_or_else(|| format!("{name} needs a value"));
@@ -102,6 +108,9 @@ impl Config {
                 "--replay" => c.replay = val(&a)?.parse().map_err(|e| format!("--replay: {e}"))?,
                 "--write-timeout" => c.write_timeout = secs(&val(&a)?)?,
                 "--idle-timeout" => c.idle_timeout = secs(&val(&a)?)?,
+                "--tls-cert" => tls_cert = Some(val(&a)?),
+                "--tls-key" => tls_key = Some(val(&a)?),
+                "--tls-min-13" => tls_min13 = true,
                 "--handshake-timeout" => c.handshake_timeout = secs(&val(&a)?)?,
                 "--max-conns" => {
                     c.max_conns = val(&a)?.parse().map_err(|e| format!("--max-conns: {e}"))?
@@ -114,6 +123,17 @@ impl Config {
                 "-h" | "--help" => return Err(USAGE.to_owned()),
                 other => return Err(format!("unknown option {other}\n{USAGE}")),
             }
+        }
+        match (tls_cert, tls_key) {
+            (Some(cert), Some(key)) => {
+                c.tls = Some(crate::tls::TlsSettings {
+                    cert,
+                    key,
+                    min_tls13: tls_min13,
+                })
+            }
+            (None, None) => {}
+            _ => return Err("--tls-cert and --tls-key must be given together".into()),
         }
         if c.link_token.len() < 16 {
             return Err("a link token of at least 16 characters is required (--link-token or WSX_LINK_TOKEN)".into());

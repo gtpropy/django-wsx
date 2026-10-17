@@ -26,9 +26,20 @@ async fn main() {
 
     let mut term =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal");
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        _ = term.recv() => {}
+    let mut hup =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).expect("signal");
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => break,
+            _ = term.recv() => break,
+            _ = hup.recv() => match &handle.tls {
+                Some(tls) => match tls.reload() {
+                    Ok(()) => eprintln!("wsx-gateway: reloaded TLS certificate"),
+                    Err(e) => eprintln!("wsx-gateway: TLS reload failed, keeping the old certificate: {e}"),
+                },
+                None => {}
+            },
+        }
     }
     handle.reg.close_all(1001);
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;

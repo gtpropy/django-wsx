@@ -20,10 +20,14 @@ class Command(BaseCommand):
         parser.add_argument("--transport", choices=["ring", "uds"], default="ring")
         parser.add_argument("--gateway", help="path to the wsx-gateway binary")
         parser.add_argument("--socket", help="fixed Unix socket path (lets other processes call wsx.publish)")
+        parser.add_argument("--tls-cert", help="serve wss:// with this PEM certificate chain")
+        parser.add_argument("--tls-key", help="the matching PEM private key")
+        parser.add_argument("--tls-min-13", action="store_true", help="refuse TLS 1.2")
 
     def handle(self, *args: object, **o: object) -> None:
         ns = argparse.Namespace(
             app="wsx.contrib.django:build", host=o["host"], port=o["port"], workers=o["workers"],
             transport=o["transport"], gateway=o["gateway"], gateway_arg=None, socket=o["socket"],
+            tls_cert=o["tls_cert"], tls_key=o["tls_key"], tls_min_13=o["tls_min_13"],
         )
         raise SystemExit(Supervisor(ns).run())

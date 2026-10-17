@@ -5,11 +5,10 @@ import json
 
 import msgspec
 import pytest
+import wsx
 from chat_memory import ALICE, BOB, make_app
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
-
-import wsx
 from wsx import Rate, StaticTokenAuth
 from wsx.protocols import Legacy01
 

@@ -114,7 +114,7 @@ processes do 2.2x the work of one on CPU-bound handlers. The page also lists wha
 Discussed in the design, absent from the code (so please do not rely on them):
 
 * Live queries (`watch(filter=...)` with initial snapshot and diffs).
-* TLS and `permessage-deflate` in the gateway (terminate TLS in your proxy), multi-host gateways.
+* `permessage-deflate` in the gateway, and multi-host gateways. (TLS is built in: `--tls-cert/--tls-key`.)
 * SQLAlchemy backend (only `MemoryBackend` and `DjangoBackend`).
 * A multi-threaded worker mode. `wsx._core` is built `gil_used = false` and the whole suite passes on free-threaded
   Python 3.14t, but a worker is still one asyncio thread (parallelism comes from processes). Wheels and a PyPI

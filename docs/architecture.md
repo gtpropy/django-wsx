@@ -22,7 +22,7 @@
 | TCP/WebSocket framing, Origin check, size and rate limits, auth timeout, ping/pong, idle and slow-consumer handling | gateway |
 | Topic subscriptions, event sequence numbers, replay log (`sys.resume`), fan-out, presence counts | gateway |
 | Handlers, `Resource`/`APIView`, serializers, permissions, scopes, DB access, idempotency, per-route rates | worker |
-| TLS | your reverse proxy |
+| TLS | the gateway (rustls, optional) or your reverse proxy |
 
 A connection is **pinned to one worker** for its lifetime, so per-connection state in handlers works. If the
 worker dies, the gateway closes its connections with `1012` and clients reconnect to another.

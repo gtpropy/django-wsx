@@ -10,7 +10,7 @@ use std::time::Instant;
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::{TcpListener, TcpStream, UnixListener};
+use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
@@ -29,12 +29,15 @@ use crate::registry::{ConnCore, Out, Outgoing, Registry, Worker};
 pub struct Handle {
     pub ws_addr: SocketAddr,
     pub reg: Arc<Registry>,
+    pub tls: Option<Arc<crate::tls::Tls>>,
 }
 
 /// Bind both listeners and start accepting. Returns once ready.
 pub async fn start(cfg: Config) -> std::io::Result<Handle> {
     let cfg = Arc::new(cfg);
     let reg = Registry::new(cfg.replay, cfg.max_topics);
+    // Validate the certificate first: a bad one should be the error the operator sees.
+    let tls = cfg.tls.clone().map(crate::tls::Tls::new).transpose()?;
 
     let _ = std::fs::remove_file(&cfg.worker_socket);
     let ul = UnixListener::bind(&cfg.worker_socket)?;
@@ -47,7 +50,7 @@ pub async fn start(cfg: Config) -> std::io::Result<Handle> {
 
     let tl = TcpListener::bind(cfg.listen).await?;
     let ws_addr = tl.local_addr()?;
-    let (r2, c2) = (reg.clone(), cfg.clone());
+    let (r2, c2, t2) = (reg.clone(), cfg.clone(), tls.clone());
     tokio::spawn(async move {
         loop {
             match tl.accept().await {
@@ -58,9 +61,22 @@ pub async fn start(cfg: Config) -> std::io::Result<Handle> {
                         drop(stream);
                         continue;
                     };
-                    let (r3, c3) = (r2.clone(), c2.clone());
+                    let (r3, c3, t3) = (r2.clone(), c2.clone(), t2.clone());
                     tokio::spawn(async move {
-                        conn_task(stream, peer, r3, c3).await;
+                        match t3 {
+                            Some(tls) => {
+                                // the TLS handshake gets the same deadline as the HTTP upgrade
+                                if let Ok(Ok(secured)) = tokio::time::timeout(
+                                    c3.handshake_timeout,
+                                    tls.acceptor().accept(stream),
+                                )
+                                .await
+                                {
+                                    conn_task(secured, peer, r3, c3).await;
+                                }
+                            }
+                            None => conn_task(stream, peer, r3, c3).await,
+                        }
                         drop(slot);
                     });
                 }
@@ -71,18 +87,18 @@ pub async fn start(cfg: Config) -> std::io::Result<Handle> {
             }
         }
     });
-    Ok(Handle { ws_addr, reg })
+    Ok(Handle { ws_addr, reg, tls })
 }
 
 /// The HTTP upgrade request is read from an untrusted peer before any framing limits apply, so cap
 /// how many bytes it may take. The cap is lifted once the handshake succeeds.
-struct Limited {
-    inner: TcpStream,
+struct Limited<S> {
+    inner: S,
     budget: usize,
     open: Arc<AtomicBool>,
 }
 
-impl AsyncRead for Limited {
+impl<S: AsyncRead + Unpin> AsyncRead for Limited<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -103,7 +119,7 @@ impl AsyncRead for Limited {
     }
 }
 
-impl AsyncWrite for Limited {
+impl<S: AsyncWrite + Unpin> AsyncWrite for Limited<S> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -119,7 +135,7 @@ impl AsyncWrite for Limited {
     }
 }
 
-type Ws = WebSocketStream<Limited>;
+type Ws<S> = WebSocketStream<Limited<S>>;
 
 struct ReqInfo {
     msgpack: bool,
@@ -182,7 +198,10 @@ enum Flow {
     Close(u16, &'static str),
 }
 
-async fn conn_task(stream: TcpStream, peer: SocketAddr, reg: Arc<Registry>, cfg: Arc<Config>) {
+async fn conn_task<S>(stream: S, peer: SocketAddr, reg: Arc<Registry>, cfg: Arc<Config>)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let info: Arc<Mutex<Option<ReqInfo>>> = Arc::new(Mutex::new(None));
     let (info2, cfg2) = (info.clone(), cfg.clone());
     // The handshake callback's error type is fixed by tungstenite.
@@ -254,7 +273,7 @@ async fn conn_task(stream: TcpStream, peer: SocketAddr, reg: Arc<Registry>, cfg:
     run_conn(ws, peer, info, reg, cfg).await;
 }
 
-async fn close_now(mut ws: Ws, code: u16, reason: &str) {
+async fn close_now<S: AsyncRead + AsyncWrite + Unpin>(mut ws: Ws<S>, code: u16, reason: &str) {
     let _ = ws
         .close(Some(CloseFrame {
             code: CloseCode::from(code),
@@ -263,7 +282,13 @@ async fn close_now(mut ws: Ws, code: u16, reason: &str) {
         .await;
 }
 
-async fn run_conn(ws: Ws, peer: SocketAddr, info: ReqInfo, reg: Arc<Registry>, cfg: Arc<Config>) {
+async fn run_conn<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    ws: Ws<S>,
+    peer: SocketAddr,
+    info: ReqInfo,
+    reg: Arc<Registry>,
+    cfg: Arc<Config>,
+) {
     let (Some(worker), Some((hello, auth_required))) = (reg.pick_worker(), reg.hello()) else {
         return close_now(ws, 1013, "no_workers").await;
     };

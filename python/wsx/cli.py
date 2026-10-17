@@ -77,7 +77,12 @@ class Supervisor:
         return e
 
     def start_gateway(self) -> None:
-        cmd = [find_gateway(self.ns.gateway), *gateway_args(self.app, f"{self.ns.host}:{self.ns.port}", self.sock, self.ns.gateway_arg or [])]
+        extra = list(self.ns.gateway_arg or [])
+        if getattr(self.ns, "tls_cert", None) or getattr(self.ns, "tls_key", None):
+            extra += ["--tls-cert", self.ns.tls_cert or "", "--tls-key", self.ns.tls_key or ""]
+            if getattr(self.ns, "tls_min_13", False):
+                extra.append("--tls-min-13")
+        cmd = [find_gateway(self.ns.gateway), *gateway_args(self.app, f"{self.ns.host}:{self.ns.port}", self.sock, extra)]
         self.gateway = subprocess.Popen(cmd, env=self.env(), stdout=subprocess.PIPE)
         assert self.gateway.stdout is not None
         line = self.gateway.stdout.readline().decode().strip()
@@ -171,6 +176,9 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--gateway", help="path to the wsx-gateway binary")
     r.add_argument("--gateway-arg", action="append", help="extra gateway flag (repeatable)")
     r.add_argument("--socket", help="fixed Unix socket path for the worker link (default: a private temp dir)")
+    r.add_argument("--tls-cert", help="serve wss:// with this PEM certificate chain (SIGHUP the gateway to reload)")
+    r.add_argument("--tls-key", help="the matching PEM private key")
+    r.add_argument("--tls-min-13", action="store_true", help="refuse TLS 1.2")
     r.add_argument("--reference", action="store_true", help="single-process Python gateway (uvicorn), no Rust")
     i = sub.add_parser("inspect", help="print every method with auth, permissions, rate, params and result")
     i.add_argument("app")

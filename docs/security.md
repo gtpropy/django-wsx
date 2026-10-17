@@ -12,8 +12,8 @@
 * **Clients are hostile.** Everything from a socket is bounded and validated before use.
 * **Workers are not trusted by the gateway, and the gateway is not trusted by workers.** Each side validates
   lengths, kinds and JSON read from the link. A worker can only act on connections pinned to it.
-* **TLS is terminated by your proxy** (nginx, Caddy, Envoy). The gateway speaks plain `ws://` on a private
-  interface. Do not expose it directly.
+* **TLS** can be terminated by the gateway itself (`wss://`) or by your proxy (nginx, Caddy, Envoy). Without
+  `--tls-cert` the gateway speaks plain `ws://`: keep it on a private interface.
 
 ## What was wrong in 0.1, and the test that now guards it
 
@@ -65,7 +65,9 @@ Reproduce: `cargo +nightly miri test -p wsx-core`;
 
 ## Known limitations (read before production)
 
-* **No TLS in the gateway.** Terminate TLS in front of it.
+* **TLS is optional in the gateway** (`--tls-cert/--tls-key`, rustls, TLS 1.2+, `--tls-min-13` for 1.3 only, SIGHUP reloads the certificate
+  and keeps the old one if the new files are bad). It does not do client certificates, OCSP stapling or SNI-based
+  multi-certificate selection; use a proxy for those.
 * **Linux ring sealing is untested here.** The memfd sealing / size checks are implemented but were developed on
   macOS, where sealing does not exist. Run the cross-process and hostile-ring tests on Linux CI before relying on it.
   On macOS a hostile worker that truncates its shared region could crash the gateway with SIGBUS.
