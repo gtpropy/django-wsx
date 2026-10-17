@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use bytes::Bytes;
 use tokio::sync::{mpsc, Notify};
-use wsx_core::frames;
+use wsx_core::template::Spec;
 use wsx_core::topic::TopicState;
 
 const SHARDS: usize = 64;
@@ -125,6 +125,7 @@ pub struct Registry {
     next_conn: AtomicU64,
     next_worker: AtomicU64,
     hello: RwLock<Option<(Bytes, bool)>>, // (sys.hello frame, auth required)
+    spec: RwLock<Arc<Spec>>,
     admitted: Mutex<(usize, HashMap<IpAddr, usize>)>, // (total, per ip)
 }
 
@@ -140,6 +141,7 @@ impl Registry {
             next_conn: AtomicU64::new(1),
             next_worker: AtomicU64::new(1),
             hello: RwLock::new(None),
+            spec: RwLock::new(Arc::new(Spec::default())),
             admitted: Mutex::new((0, HashMap::new())),
         })
     }
@@ -211,6 +213,15 @@ impl Registry {
 
     pub fn set_hello(&self, frame: Bytes, auth_required: bool) {
         *self.hello.write().unwrap() = Some((frame, auth_required));
+    }
+
+    pub fn set_spec(&self, spec: Spec) {
+        *self.spec.write().unwrap() = Arc::new(spec);
+    }
+
+    /// The wire-format rules announced by the connected worker (built-in JSON-RPC until one connects).
+    pub fn spec(&self) -> Arc<Spec> {
+        self.spec.read().unwrap().clone()
     }
 
     pub fn hello(&self) -> Option<(Bytes, bool)> {
@@ -335,7 +346,7 @@ impl Registry {
             state: TopicState::new(self.replay),
         });
         let seq = t.state.next(log);
-        let frame = frames::event(topic, event, seq, data);
+        let frame = self.spec().event(topic, event, seq, data);
         t.state.record(seq, frame.clone());
         for (id, c) in &t.subs {
             if Some(*id) != exclude {

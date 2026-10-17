@@ -56,6 +56,27 @@ struct Hello<'a> {
     role: &'a str,
     #[serde(borrow, default)]
     hello: Option<&'a RawValue>,
+    /// The complete, already-rendered `sys.hello` frame (so a custom protocol controls its shape).
+    #[serde(default)]
+    hello_frame: Option<String>,
+    #[serde(default)]
+    protocol: Option<ProtocolSpec>,
+}
+
+#[derive(serde::Deserialize)]
+struct ProtocolSpec {
+    keys: KeysSpec,
+    result: Option<String>,
+    error: Option<String>,
+    event: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct KeysSpec {
+    id: String,
+    method: String,
+    params: String,
+    cancel: String,
 }
 
 async fn handle(mut stream: UnixStream, reg: Arc<Registry>, cfg: Arc<Config>) {
@@ -96,7 +117,36 @@ async fn handle(mut stream: UnixStream, reg: Arc<Registry>, cfg: Arc<Config>) {
         return publisher(stream, dec, reg).await;
     }
     let Some(hello_obj) = hello.hello else { return };
-    let hello_frame = frames::hello(hello_obj.get().as_bytes());
+    let hello_frame = match &hello.hello_frame {
+        Some(f) if frames::is_json_value(f.as_bytes()) => Bytes::from(f.clone()),
+        Some(_) => {
+            eprintln!("wsx-gateway: worker sent a hello_frame that is not valid JSON");
+            return;
+        }
+        None => frames::hello(hello_obj.get().as_bytes()),
+    };
+    if let Some(p) = &hello.protocol {
+        let keys = wsx_core::template::PeekKeys {
+            id: p.keys.id.clone(),
+            method: p.keys.method.clone(),
+            params: p.keys.params.clone(),
+            cancel: p.keys.cancel.clone(),
+        };
+        match wsx_core::template::Spec::new(
+            keys,
+            p.result.as_deref(),
+            p.error.as_deref(),
+            p.event.as_deref(),
+        ) {
+            Ok(spec) => reg.set_spec(spec),
+            Err(e) => {
+                eprintln!("wsx-gateway: refusing worker: bad protocol spec: {e}");
+                return;
+            }
+        }
+    } else {
+        reg.set_spec(wsx_core::template::Spec::default());
+    }
     let auth_required = hello.auth == "required";
     let use_ring = hello.transport == "ring";
     let ring_bytes = if hello.ring_bytes == 0 {

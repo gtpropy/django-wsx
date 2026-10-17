@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import OrderedDict, deque
 from typing import TYPE_CHECKING, Any
 
-from .protocol import enc_event
+from .protocol import JSON_RPC, Protocol
 
 if TYPE_CHECKING:
     from .conn import Conn
@@ -18,7 +18,8 @@ class PubSub:
     bounds how many idle topics keep a log.
     """
 
-    def __init__(self, replay: int = 256, max_topics: int = 10_000) -> None:
+    def __init__(self, replay: int = 256, max_topics: int = 10_000, protocol: Protocol = JSON_RPC) -> None:
+        self.protocol = protocol
         self.replay_size = replay
         self.max_topics = max_topics
         self._subs: dict[str, set[Conn]] = {}
@@ -55,7 +56,7 @@ class PubSub:
         if log:
             seq = self._seq.get(topic, 0) + 1
             self._seq[topic] = seq
-        frame = enc_event(topic, event, seq, data)
+        frame = self.protocol.event(topic, event, seq, data)
         if log and self.replay_size:
             buf = self._log.get(topic)
             if buf is None:

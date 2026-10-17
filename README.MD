@@ -113,11 +113,8 @@ processes do 2.2x the work of one on CPU-bound handlers. The page also lists wha
 
 Discussed in the design, absent from the code (so please do not rely on them):
 
-* Pluggable wire formats (`Protocol` classes). Free-form results, `Response(meta=)`, `Raw`, `envelope=False` exist.
-* DRF class names beyond `APIView`: `GenericView`, mixins, `ViewSet`, `Router`.
-* Generated clients (`wsx client ts|py`), AsyncAPI schema, `wsx inspect`, the web playground.
 * Live queries (`watch(filter=...)` with initial snapshot and diffs).
-* TLS and `permessage-deflate` in the gateway (terminate TLS in your proxy), multi-host gateways, msgpack codec.
+* TLS and `permessage-deflate` in the gateway (terminate TLS in your proxy), multi-host gateways.
 * SQLAlchemy backend (only `MemoryBackend` and `DjangoBackend`).
 * A multi-threaded worker mode. `wsx._core` is built `gil_used = false` and the whole suite passes on free-threaded
   Python 3.14t, but a worker is still one asyncio thread (parallelism comes from processes). Wheels and a PyPI

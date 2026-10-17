@@ -39,6 +39,37 @@ fn valid_id(raw: &str) -> bool {
     }
 }
 
+/// Inspect a frame whose fields are named by `keys` (the default JSON-RPC names take a faster path).
+pub fn peek_with<'a>(frame: &'a [u8], keys: &crate::template::PeekKeys) -> Peek<'a> {
+    if keys.is_default() {
+        return peek(frame);
+    }
+    let first = frame.iter().find(|b| !b.is_ascii_whitespace());
+    if first == Some(&b'[') {
+        return peek(frame);
+    }
+    let Ok(map) = serde_json::from_slice::<std::collections::HashMap<&'a str, &'a RawValue>>(frame)
+    else {
+        return Peek::Other;
+    };
+    if map.contains_key(keys.cancel.as_str()) {
+        return Peek::Cancel;
+    }
+    let method = map
+        .get(keys.method.as_str())
+        .and_then(|r| serde_json::from_str::<&str>(r.get()).ok());
+    match method {
+        Some(m) => Peek::Call {
+            id: map
+                .get(keys.id.as_str())
+                .map(|r| r.get())
+                .filter(|r| valid_id(r)),
+            method: m,
+        },
+        None => Peek::Other,
+    }
+}
+
 pub fn peek(frame: &[u8]) -> Peek<'_> {
     let first = frame.iter().find(|b| !b.is_ascii_whitespace());
     if first == Some(&b'[') {
@@ -112,6 +143,32 @@ mod tests {
         let long = format!(r#"{{"id":"{}","method":"m"}}"#, "x".repeat(80));
         assert_eq!(
             peek(long.as_bytes()),
+            Peek::Call {
+                id: None,
+                method: "m"
+            }
+        );
+    }
+
+    #[test]
+    fn custom_key_names() {
+        use crate::template::PeekKeys;
+        let k = PeekKeys {
+            method: "action".into(),
+            params: "data".into(),
+            ..PeekKeys::default()
+        };
+        assert_eq!(
+            peek_with(br#"{"id": 3, "action": "sys.ping", "data": {}}"#, &k),
+            Peek::Call {
+                id: Some("3"),
+                method: "sys.ping"
+            }
+        );
+        assert_eq!(peek_with(br#"{"method":"x"}"#, &k), Peek::Other); // the default key is not the method here
+        assert_eq!(peek_with(br#"{"cancel": 3}"#, &k), Peek::Cancel);
+        assert_eq!(
+            peek_with(br#"{"id":{"x":1},"action":"m"}"#, &k),
             Peek::Call {
                 id: None,
                 method: "m"

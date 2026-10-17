@@ -8,8 +8,6 @@ from collections.abc import Mapping
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
-from .protocol import enc_event
-
 if TYPE_CHECKING:
     from .app import WSX
 
@@ -100,7 +98,7 @@ class Conn:
     # ---- helpers for handlers ----
     async def send(self, event: str, data: Any = None) -> None:
         """Push an event to this connection only."""
-        self.enqueue(enc_event("", event, 0, data))
+        self.enqueue(self.app.protocol.event("", event, 0, data))
 
     async def subscribe(self, topic: str) -> None:
         self.app.pubsub.subscribe(self, topic)

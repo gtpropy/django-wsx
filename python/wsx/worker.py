@@ -256,6 +256,9 @@ class WorkerLink:
             "transport": self.transport,
             "ring_bytes": self.ring_bytes,
             "hello": self.app.hello_data(),
+            # the complete first frame, in the app's wire format; the gateway sends it verbatim
+            "hello_frame": self.app.protocol.event("", "sys.hello", 0, self.app.hello_data()).decode(),
+            "protocol": self.app.protocol.gateway_spec(),
         }
         sock.sendall(link.encode(Kind.HELLO, 0, json.dumps(hello).encode()))
         tasks: list[asyncio.Task[None]] = []

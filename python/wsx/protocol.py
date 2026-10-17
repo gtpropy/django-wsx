@@ -100,35 +100,47 @@ def _valid_id(v: Any) -> bool:
     return isinstance(v, str) and 0 < len(v) <= MAX_ID_LEN
 
 
-def _one(obj: Any) -> Call | Cancel:
+@dataclass(frozen=True, slots=True)
+class Keys:
+    """Names of the fields in an incoming frame. The gateway reads ``id`` and ``method`` using these."""
+
+    id: str = "id"
+    method: str = "method"
+    params: str = "params"
+    cancel: str = "cancel"
+    key: str = "key"
+    trace: str = "trace"
+
+
+def _one(obj: Any, k: Keys) -> Call | Cancel:
     if not isinstance(obj, dict):
         raise InvalidRequest("frame must be an object")
-    if "cancel" in obj:
-        if not _valid_id(obj["cancel"]):
+    if k.cancel in obj:
+        if not _valid_id(obj[k.cancel]):
             raise InvalidRequest("bad cancel id")
-        return Cancel(obj["cancel"])
-    method = obj.get("method")
+        return Cancel(obj[k.cancel])
+    method = obj.get(k.method)
     if not isinstance(method, str) or not method or len(method) > 128:
         raise InvalidRequest("missing or invalid method")
-    cid = obj.get("id")
+    cid = obj.get(k.id)
     if cid is not None and not _valid_id(cid):
         raise InvalidRequest("invalid id")
-    params = obj.get("params")
+    params = obj.get(k.params)
     if params is None:
         params = {}
     elif not isinstance(params, dict):
         raise InvalidRequest("params must be an object")
-    key = obj.get("key")
+    key = obj.get(k.key)
     if key is not None and (not isinstance(key, str) or len(key) > 128):
         raise InvalidRequest("invalid key")
-    trace = obj.get("trace")
+    trace = obj.get(k.trace)
     if trace is not None and (not isinstance(trace, str) or len(trace) > 128):
         raise InvalidRequest("invalid trace")
     return Call(cid, method, params, key, trace)
 
 
-def parse(data: bytes | str) -> list[Call | Cancel]:
-    """Parse one frame (single call or batch). Raises ``ParseError``/``InvalidRequest``."""
+def parse_with(data: bytes | str, keys: Keys) -> list[Call | Cancel]:
+    """Parse one frame (single call or batch) using ``keys``. Raises ``ParseError``/``InvalidRequest``."""
     try:
         obj = decode(data)
     except (msgspec.DecodeError, UnicodeDecodeError, ValueError) as e:
@@ -138,31 +150,88 @@ def parse(data: bytes | str) -> list[Call | Cancel]:
             raise InvalidRequest("empty batch")
         if len(obj) > MAX_BATCH:
             raise InvalidRequest("batch too large")
-        return [_one(o) for o in obj]
-    return [_one(obj)]
+        return [_one(o, keys) for o in obj]
+    return [_one(obj, keys)]
+
+
+class Protocol:
+    """How frames look on the wire. Subclass to speak a different format.
+
+    * ``keys`` names the incoming fields (the gateway reads ``id``/``method`` through them).
+    * ``result``/``error``/``chunk``/``done``/``event`` render what the *worker* sends.
+    * ``*_template`` tell the gateway how to render the few frames it produces itself (ping reply,
+      rate-limit and auth errors, resume result, events). Placeholders: ``{id}`` (raw JSON), ``{result}``
+      (raw JSON), ``{code}`` ``{message}`` ``{event}`` ``{topic}`` (JSON strings), ``{status}`` ``{seq}``
+      (numbers), ``{data}`` (raw JSON), ``{retry_after}`` (number or null). Leave them ``None`` for the
+      default JSON-RPC shape.
+    """
+
+    name = "jsonrpc"
+    keys = Keys()
+    result_template: str | None = None
+    error_template: str | None = None
+    event_template: str | None = None
+
+    def parse(self, data: bytes | str) -> list[Call | Cancel]:
+        return parse_with(data, self.keys)
+
+    def result(self, cid: Any, result: Any, meta: dict[str, Any] | None = None) -> bytes:
+        frame: dict[str, Any] = {"id": cid, "result": result}
+        if meta:
+            frame["meta"] = meta
+        return encode(frame)
+
+    def error(self, cid: Any, err: APIError, trace: str | None = None) -> bytes:
+        frame: dict[str, Any] = {"id": cid, "error": err.to_dict()}
+        if trace:
+            frame["trace"] = trace
+        return encode(frame)
+
+    def chunk(self, cid: Any, chunk: Any) -> bytes:
+        return encode({"id": cid, "chunk": chunk})
+
+    def done(self, cid: Any) -> bytes:
+        return encode({"id": cid, "done": True})
+
+    def event(self, topic: str, event: str, seq: int, data: Any) -> bytes:
+        return encode({"event": event, "topic": topic, "seq": seq, "data": data})
+
+    def gateway_spec(self) -> dict[str, Any] | None:
+        """What the gateway needs to speak this protocol; ``None`` means the built-in JSON-RPC shape."""
+        if self.result_template is None and self.error_template is None and self.event_template is None and self.keys == Keys():
+            return None
+        k = self.keys
+        return {
+            "name": self.name,
+            "keys": {"id": k.id, "method": k.method, "params": k.params, "cancel": k.cancel},
+            "result": self.result_template,
+            "error": self.error_template,
+            "event": self.event_template,
+        }
+
+
+JSON_RPC = Protocol()
+
+
+def parse(data: bytes | str) -> list[Call | Cancel]:
+    return JSON_RPC.parse(data)
 
 
 def enc_result(cid: Any, result: Any, meta: dict[str, Any] | None = None) -> bytes:
-    frame: dict[str, Any] = {"id": cid, "result": result}
-    if meta:
-        frame["meta"] = meta
-    return encode(frame)
+    return JSON_RPC.result(cid, result, meta)
 
 
 def enc_error(cid: Any, err: APIError, trace: str | None = None) -> bytes:
-    frame: dict[str, Any] = {"id": cid, "error": err.to_dict()}
-    if trace:
-        frame["trace"] = trace
-    return encode(frame)
+    return JSON_RPC.error(cid, err, trace)
 
 
 def enc_event(topic: str, event: str, seq: int, data: Any) -> bytes:
-    return encode({"event": event, "topic": topic, "seq": seq, "data": data})
+    return JSON_RPC.event(topic, event, seq, data)
 
 
 def enc_chunk(cid: Any, chunk: Any) -> bytes:
-    return encode({"id": cid, "chunk": chunk})
+    return JSON_RPC.chunk(cid, chunk)
 
 
 def enc_done(cid: Any) -> bytes:
-    return encode({"id": cid, "done": True})
+    return JSON_RPC.done(cid)

@@ -7,6 +7,8 @@ import logging
 from collections.abc import Callable
 from typing import Any
 
+import msgspec
+
 log = logging.getLogger("wsx.asgi")
 
 
@@ -45,7 +47,10 @@ def make_asgi(app: Any) -> Callable[..., Any]:
         if not _origin_ok(app, scope):
             await send({"type": "websocket.close", "code": 4403, "reason": "origin_not_allowed"})
             return
-        await send({"type": "websocket.accept"})
+        offered = scope.get("subprotocols", [])
+        msgpack = "wsx.msgpack" in offered
+        chosen = "wsx.msgpack" if msgpack else ("wsx.json" if "wsx.json" in offered else None)
+        await send({"type": "websocket.accept", **({"subprotocol": chosen} if chosen else {})})
 
         client = scope.get("client")
         conn = app.new_conn(scope=scope, ip=client[0] if client else None)
@@ -55,7 +60,7 @@ def make_asgi(app: Any) -> Callable[..., Any]:
             while True:
                 frame = await conn.queue.get()
                 if frame:
-                    await send({"type": "websocket.send", "text": frame.decode()})
+                    await send(_outgoing(frame, msgpack))
 
         async def watchdog() -> None:
             if not app.auth_backends:
@@ -71,7 +76,22 @@ def make_asgi(app: Any) -> Callable[..., Any]:
                     conn.close()
                     return
                 data = msg.get("text")
-                if data is None:
+                if msgpack:  # MessagePack connections speak binary frames only; the app sees JSON
+                    raw = msg.get("bytes")
+                    if raw is None:
+                        if data is not None:
+                            conn.close(1003, "text_not_allowed")
+                            return
+                        continue
+                    if len(raw) > app.max_frame:
+                        conn.close(1009, "frame_too_large")
+                        return
+                    try:
+                        data = msgspec.json.encode(msgspec.msgpack.decode(raw))
+                    except (msgspec.DecodeError, msgspec.EncodeError, TypeError):
+                        conn.close(1007, "invalid_msgpack")
+                        return
+                elif data is None:
                     data = msg.get("bytes")
                     if data is None:
                         continue
@@ -91,7 +111,7 @@ def make_asgi(app: Any) -> Callable[..., Any]:
                 while not conn.queue.empty():
                     frame = conn.queue.get_nowait()
                     if frame:
-                        await send({"type": "websocket.send", "text": frame.decode()})
+                        await send(_outgoing(frame, msgpack))
             except Exception:
                 pass
             await app.disconnect(conn)
@@ -101,6 +121,12 @@ def make_asgi(app: Any) -> Callable[..., Any]:
                 pass
 
     return asgi
+
+
+def _outgoing(frame: bytes, msgpack: bool) -> dict[str, Any]:
+    if msgpack:
+        return {"type": "websocket.send", "bytes": msgspec.msgpack.encode(msgspec.json.decode(frame))}
+    return {"type": "websocket.send", "text": frame.decode()}
 
 
 def _origin_ok(app: Any, scope: dict[str, Any]) -> bool:

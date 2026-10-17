@@ -38,6 +38,10 @@ def _text(obj: Any) -> str:
     return _enc.encode(obj).decode()
 
 
+_mp_enc = msgspec.msgpack.Encoder()
+_mp_dec = msgspec.msgpack.Decoder()
+
+
 class EventStream:
     """Async iterator over events, optionally filtered by event-name prefix and/or topic."""
 
@@ -106,7 +110,11 @@ class Client:
         max_backoff: float = 10.0,
         call_timeout: float = 15.0,
         ssl: _ssl.SSLContext | None = None,
+        codec: str = "json",
     ) -> None:
+        if codec not in ("json", "msgpack"):
+            raise ValueError("codec must be 'json' or 'msgpack'")
+        self.codec = codec
         self.url, self.token, self.origin = url, token, origin
         self.headers = headers or {}
         self.reconnect, self.max_backoff, self.call_timeout, self.ssl = reconnect, max_backoff, call_timeout, ssl
@@ -153,18 +161,20 @@ class Client:
         from websockets.asyncio.client import connect as ws_connect
 
         kw: dict[str, Any] = {"max_size": None, "additional_headers": self.headers or None}
+        if self.codec == "msgpack":
+            kw["subprotocols"] = ["wsx.msgpack"]
         if self.origin:
             kw["origin"] = self.origin
         if self.ssl is not None:
             kw["ssl"] = self.ssl
         self._ws = await ws_connect(self.url, **kw)
-        first = _dec.decode(await self._ws.recv())
+        first = self._unpack(await self._ws.recv())
         self.hello = wrap(first.get("data", {})) if first.get("event") == "sys.hello" else None
         if self.token:
             # not routed through the reader yet: do the request/reply by hand
-            await self._ws.send(_text({"id": 0, "method": "sys.auth", "params": {"token": self.token}}))
+            await self._ws.send(self._pack({"id": 0, "method": "sys.auth", "params": {"token": self.token}}))
             while True:
-                f = _dec.decode(await self._ws.recv())
+                f = self._unpack(await self._ws.recv())
                 if f.get("id") == 0:
                     if "error" in f:
                         raise RemoteError(f["error"])
@@ -172,12 +182,18 @@ class Client:
         self._ready.set()
 
     # --------------------------------------------------------------------- io
+    def _pack(self, obj: Any) -> str | bytes:
+        return _mp_enc.encode(obj) if self.codec == "msgpack" else _text(obj)
+
+    def _unpack(self, raw: str | bytes) -> Any:
+        return _mp_dec.decode(raw) if self.codec == "msgpack" else _dec.decode(raw)
+
     async def _run(self) -> None:
         backoff = 0.2
         while not self._closed:
             try:
                 async for raw in self._ws:
-                    self._on_frame(_dec.decode(raw))
+                    self._on_frame(self._unpack(raw))
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -257,7 +273,7 @@ class Client:
         if key:
             frame["key"] = key
         try:
-            await self._ws.send(_text(frame))
+            await self._ws.send(self._pack(frame))
             f = await asyncio.wait_for(fut, self.call_timeout)
         finally:
             self._pending.pop(cid, None)
@@ -274,7 +290,7 @@ class Client:
 
     async def notify(self, method: str, **params: Any) -> None:
         await self._ready.wait()
-        await self._ws.send(_text({"method": method, "params": params}))
+        await self._ws.send(self._pack({"method": method, "params": params}))
 
     def events(self, prefix: str | None = None, *, topic: str | None = None) -> EventStream:
         s = EventStream(self, prefix, topic)

@@ -17,10 +17,10 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::tungstenite::{http, Error as WsError, Message, Utf8Bytes};
 use tokio_tungstenite::{accept_hdr_async_with_config, WebSocketStream};
-use wsx_core::frames;
 use wsx_core::limits::{Bucket, Rate};
-use wsx_core::peek::{peek, Peek};
+use wsx_core::peek::{peek_with, Peek};
 use wsx_core::record::kind;
+use wsx_core::template::Spec;
 
 use crate::config::Config;
 use crate::link;
@@ -122,6 +122,7 @@ impl AsyncWrite for Limited {
 type Ws = WebSocketStream<Limited>;
 
 struct ReqInfo {
+    msgpack: bool,
     path: String,
     query: String,
     headers: Vec<(String, String)>,
@@ -148,6 +149,34 @@ where
     }
 }
 
+/// JSON <-> MessagePack at the edge: workers and the registry only ever see JSON.
+fn json_to_msgpack(b: &[u8]) -> Option<Vec<u8>> {
+    let mut de = serde_json::Deserializer::from_slice(b);
+    let mut out = Vec::with_capacity(b.len());
+    serde_transcode::transcode(&mut de, &mut rmp_serde::Serializer::new(&mut out)).ok()?;
+    de.end().ok()?;
+    Some(out)
+}
+
+fn msgpack_to_json(b: &[u8]) -> Option<Vec<u8>> {
+    let mut de = rmp_serde::Deserializer::new(b);
+    let mut out = Vec::with_capacity(b.len() * 2);
+    serde_transcode::transcode(&mut de, &mut serde_json::Serializer::new(&mut out)).ok()?;
+    // reject trailing garbage: exactly one value per frame
+    if de.into_inner().len() != 0 {
+        return None;
+    }
+    Some(out)
+}
+
+fn encode_for(msgpack: bool, frame: Bytes) -> Option<Message> {
+    if msgpack {
+        json_to_msgpack(&frame).map(|v| Message::Binary(v.into()))
+    } else {
+        text(frame)
+    }
+}
+
 enum Flow {
     Continue,
     Close(u16, &'static str),
@@ -167,7 +196,28 @@ async fn conn_task(stream: TcpStream, peer: SocketAddr, reg: Arc<Registry>, cfg:
                 _ => return Err(reject(403, "origin not allowed")),
             }
         }
+        let offered: Vec<String> = req
+            .headers()
+            .get_all("sec-websocket-protocol")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(',').map(|p| p.trim().to_owned()))
+            .collect();
+        let msgpack = offered.iter().any(|p| p == "wsx.msgpack");
+        let mut resp = resp;
+        if msgpack {
+            resp.headers_mut().insert(
+                "sec-websocket-protocol",
+                http::HeaderValue::from_static("wsx.msgpack"),
+            );
+        } else if offered.iter().any(|p| p == "wsx.json") {
+            resp.headers_mut().insert(
+                "sec-websocket-protocol",
+                http::HeaderValue::from_static("wsx.json"),
+            );
+        }
         *info2.lock().unwrap() = Some(ReqInfo {
+            msgpack,
             path: req.uri().path().to_owned(),
             query: req.uri().query().unwrap_or("").to_owned(),
             headers: req
@@ -231,12 +281,14 @@ async fn run_conn(ws: Ws, peer: SocketAddr, info: ReqInfo, reg: Arc<Registry>, c
     });
     let connect_rec = Outgoing::new(kind::CONNECT, id, connect.to_string().into_bytes());
     let (mut sink, mut stream) = ws.split();
+    let msgpack = info.msgpack;
+    let spec = reg.spec();
 
     let close: Option<(u16, String)> = 'conn: {
         if worker.tx.send(connect_rec).await.is_err() {
             break 'conn Some((1012, "worker_gone".into()));
         }
-        if let Some(m) = text(hello) {
+        if let Some(m) = encode_for(msgpack, hello) {
             if send_timed(&mut sink, m, &cfg).await.is_err() {
                 break 'conn None;
             }
@@ -261,7 +313,7 @@ async fn run_conn(ws: Ws, peer: SocketAddr, info: ReqInfo, reg: Arc<Registry>, c
                     Some(Out::Authed) => authed = true,
                     Some(Out::Close(c, r)) => break Some((c, r)),
                     Some(Out::Frame(b)) => {
-                        if let Some(m) = text(b) {
+                        if let Some(m) = encode_for(msgpack, b) {
                             if send_timed(&mut sink, m, &cfg).await.is_err() { break None; }
                         }
                     }
@@ -277,12 +329,21 @@ async fn run_conn(ws: Ws, peer: SocketAddr, info: ReqInfo, reg: Arc<Registry>, c
                     Some(Ok(m)) => {
                         last_seen = Instant::now();
                         match m {
-                            Message::Text(t) => {
-                                match on_text(t.as_bytes(), &core, &reg, &worker, &cfg, &mut bucket, authed, auth_required).await {
+                            Message::Text(t) if !msgpack => {
+                                match on_text(t.as_bytes(), &core, &reg, &worker, &cfg, &spec, &mut bucket, authed, auth_required).await {
                                     Flow::Continue => {}
                                     Flow::Close(c, r) => break Some((c, r.into())),
                                 }
                             }
+                            Message::Binary(b) if msgpack => {
+                                if b.len() > cfg.max_frame { break Some((1009, "frame_too_large".into())); }
+                                let Some(json) = msgpack_to_json(&b) else { break Some((1007, "invalid_msgpack".into())); };
+                                match on_text(&json, &core, &reg, &worker, &cfg, &spec, &mut bucket, authed, auth_required).await {
+                                    Flow::Continue => {}
+                                    Flow::Close(c, r) => break Some((c, r.into())),
+                                }
+                            }
+                            Message::Text(_) if msgpack => break Some((1003, "text_not_allowed".into())),
                             Message::Binary(_) if !authed => break Some((4400, "binary_not_allowed".into())),
                             Message::Binary(_) => {}
                             Message::Ping(p) => {
@@ -328,6 +389,7 @@ async fn on_text(
     reg: &Arc<Registry>,
     worker: &Arc<Worker>,
     cfg: &Config,
+    spec: &Spec,
     bucket: &mut Option<(Rate, Bucket)>,
     authed: bool,
     auth_required: bool,
@@ -335,7 +397,7 @@ async fn on_text(
     if data.len() > cfg.max_frame {
         return Flow::Close(1009, "frame_too_large");
     }
-    let pk = peek(data);
+    let pk = peek_with(data, &spec.keys);
     if let Some((rate, b)) = bucket {
         let charge = match &pk {
             Peek::Batch(n) => *n as f64,
@@ -344,14 +406,14 @@ async fn on_text(
         if let Err(retry) = b.take(*rate, charge, Instant::now()) {
             match &pk {
                 Peek::Call { id: None, .. } | Peek::Cancel => {} // notifications get no reply
-                Peek::Call { id, .. } => core.push(Out::Frame(frames::error(
+                Peek::Call { id, .. } => core.push(Out::Frame(spec.error(
                     *id,
                     "rate_limited",
                     429,
                     "Too many requests",
                     Some(retry.as_secs_f64()),
                 ))),
-                _ => core.push(Out::Frame(frames::error(
+                _ => core.push(Out::Frame(spec.error(
                     None,
                     "rate_limited",
                     429,
@@ -367,7 +429,7 @@ async fn on_text(
             id: Some(id),
             method: "sys.ping",
         } => {
-            core.push(Out::Frame(frames::result(id, "\"pong\"")));
+            core.push(Out::Frame(spec.result(id, "\"pong\"")));
             return Flow::Continue;
         }
         Peek::Call {
@@ -375,7 +437,7 @@ async fn on_text(
             method: "sys.resume",
         } => {
             let Some(id) = id else { return Flow::Continue };
-            resume(data, id, core, reg, authed || !auth_required);
+            resume(data, id, core, reg, spec, authed || !auth_required);
             return Flow::Continue;
         }
         _ => {}
@@ -387,9 +449,9 @@ async fn on_text(
     Flow::Continue
 }
 
-fn resume(data: &[u8], id: &str, core: &Arc<ConnCore>, reg: &Arc<Registry>, ok: bool) {
+fn resume(data: &[u8], id: &str, core: &Arc<ConnCore>, reg: &Arc<Registry>, spec: &Spec, ok: bool) {
     if !ok {
-        core.push(Out::Frame(frames::error(
+        core.push(Out::Frame(spec.error(
             Some(id),
             "unauthenticated",
             401,
@@ -400,9 +462,14 @@ fn resume(data: &[u8], id: &str, core: &Arc<ConnCore>, reg: &Arc<Registry>, ok: 
     }
     let topics = serde_json::from_slice::<serde_json::Value>(data)
         .ok()
-        .and_then(|v| v.get("params")?.get("topics")?.as_object().cloned());
+        .and_then(|v| {
+            v.get(spec.keys.params.as_str())?
+                .get("topics")?
+                .as_object()
+                .cloned()
+        });
     let Some(topics) = topics else {
-        core.push(Out::Frame(frames::error(
+        core.push(Out::Frame(spec.error(
             Some(id),
             "validation_failed",
             422,
@@ -422,8 +489,45 @@ fn resume(data: &[u8], id: &str, core: &Arc<ConnCore>, reg: &Arc<Registry>, ok: 
         }
     }
     let gaps_json = serde_json::to_string(&gaps).unwrap_or_else(|_| "[]".into());
-    core.push(Out::Frame(frames::result(
-        id,
-        &format!("{{\"gaps\":{gaps_json}}}"),
-    )));
+    core.push(Out::Frame(
+        spec.result(id, &format!("{{\"gaps\":{gaps_json}}}")),
+    ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_and_msgpack_roundtrip_preserves_structure() {
+        let json = br#"{"id":7,"method":"m","params":{"a":[1,2.5,"x",null,true],"n":{"k":-3}}}"#;
+        let mp = json_to_msgpack(json).unwrap();
+        assert!(mp.len() < json.len());
+        let back = msgpack_to_json(&mp).unwrap();
+        let a: serde_json::Value = serde_json::from_slice(json).unwrap();
+        let b: serde_json::Value = serde_json::from_slice(&back).unwrap();
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn invalid_msgpack_is_rejected_not_panicked_on() {
+        for bad in [
+            &b"\xc1"[..],
+            b"\x81\xc0\x01", /* non-string map key */
+            b"",
+            b"\x92\x01", /* truncated */
+        ] {
+            assert!(msgpack_to_json(bad).is_none(), "{bad:?}");
+        }
+        // one value per frame: trailing bytes are an error
+        let mut two = json_to_msgpack(b"1").unwrap();
+        two.extend(json_to_msgpack(b"2").unwrap());
+        assert!(msgpack_to_json(&two).is_none());
+    }
+
+    #[test]
+    fn invalid_json_is_not_transcoded() {
+        assert!(json_to_msgpack(b"{").is_none());
+        assert!(json_to_msgpack(b"1 2").is_none());
+    }
 }

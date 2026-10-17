@@ -32,17 +32,7 @@ from .errors import (
     Unauthenticated,
     ValidationFailed,
 )
-from .protocol import (
-    Call,
-    Cancel,
-    Raw,
-    Response,
-    enc_chunk,
-    enc_done,
-    enc_error,
-    enc_result,
-    parse,
-)
+from .protocol import JSON_RPC, Call, Cancel, Protocol, Raw, Response
 from .pubsub import PubSub
 from .request import Request
 from .route import Route
@@ -113,7 +103,9 @@ class WSX:
         queue_size: int = 1024,
         idempotency_ttl: float = 300.0,
         max_result: int = 512 * 1024,
+        protocol: Protocol | None = None,
     ) -> None:
+        self.protocol = protocol or JSON_RPC
         self.backend = db
         if db is not None:
             db_mod.use(db)
@@ -136,7 +128,7 @@ class WSX:
         self.inflight = inflight
         self.auth_timeout = auth_timeout
         self.max_auth_attempts = max_auth_attempts
-        self.pubsub = pubsub or PubSub()
+        self.pubsub = pubsub or PubSub(protocol=self.protocol)
         self.conn_rate = as_rate(conn_rate)
         self.queue_size = queue_size
         self.idempotency_ttl = idempotency_ttl
@@ -323,9 +315,9 @@ class WSX:
             conn.close(1009, "frame_too_large")
             return
         try:
-            frames = parse(data)
+            frames = self.protocol.parse(data)
         except APIError as e:
-            conn.enqueue(enc_error(None, e))
+            conn.enqueue(self.protocol.error(None, e))
             return
         for f in frames:
             if isinstance(f, Cancel):
@@ -351,7 +343,7 @@ class WSX:
 
     def _error(self, conn: Conn, call: Call, err: APIError) -> None:
         if call.id is not None:
-            conn.enqueue(enc_error(call.id, err, call.trace))
+            conn.enqueue(self.protocol.error(call.id, err, call.trace))
 
     # --------------------------------------------------------------- dispatch
     async def _handle(self, conn: Conn, call: Call, key: Any) -> None:
@@ -389,7 +381,7 @@ class WSX:
                 except Exception:
                     log.exception("on_error hook failed")
             if call.id is not None:
-                conn.enqueue(enc_error(call.id, ServerError(), trace))
+                conn.enqueue(self.protocol.error(call.id, ServerError(), trace))
         finally:
             conn.inflight.pop(key, None)
             conn.apply_pending_close()
@@ -445,23 +437,23 @@ class WSX:
             if inspect.isasyncgen(result):
                 try:
                     async for chunk in result:
-                        conn.enqueue(enc_chunk(call.id, chunk))
+                        conn.enqueue(self.protocol.chunk(call.id, chunk))
                 finally:
                     await result.aclose()
-                conn.enqueue(enc_done(call.id))
+                conn.enqueue(self.protocol.done(call.id))
             elif isinstance(result, Response):
-                conn.enqueue(enc_result(call.id, result.data, result.meta))
+                conn.enqueue(self.protocol.result(call.id, result.data, result.meta))
             elif route is not None and not route.envelope:
                 conn.enqueue(self._bounded(call, Raw(result).encode()))
             else:
-                conn.enqueue(self._bounded(call, enc_result(call.id, result)))
+                conn.enqueue(self._bounded(call, self.protocol.result(call.id, result)))
         except TypeError:
             raise ServerError() from None
 
     def _bounded(self, call: Call, frame: bytes) -> bytes:
         """A result larger than ``max_result`` becomes an error: it could never cross the gateway link."""
         if len(frame) > self.max_result:
-            return enc_error(call.id, PayloadTooLarge(f"Result exceeds {self.max_result} bytes"), call.trace)
+            return self.protocol.error(call.id, PayloadTooLarge(f"Result exceeds {self.max_result} bytes"), call.trace)
         return frame
 
     # ------------------------------------------------------------ sys methods

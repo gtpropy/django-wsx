@@ -7,4 +7,5 @@ pub mod frames;
 pub mod limits;
 pub mod peek;
 pub mod record;
+pub mod template;
 pub mod topic;

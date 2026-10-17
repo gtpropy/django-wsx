@@ -72,6 +72,31 @@ Tokens are sent in `sys.auth`, never in the URL.
 * Events carry per-topic `seq`. The gateway keeps a bounded replay log per topic for `sys.resume`;
   if the requested seq is no longer buffered the topic is reported in `gaps`.
 
+### Other wire formats
+
+The JSON-RPC shape above is the default. An app can speak a different one with a `Protocol` subclass:
+
+```python
+from wsx import WSX
+from wsx.protocols import Legacy01          # the 0.1 shape: {"id","action","data"} / {"id","ok","data"}
+app = WSX(protocol=Legacy01())
+```
+
+A `Protocol` declares the **incoming key names** (`keys`) and renders what the worker sends (`result`, `error`,
+`chunk`, `done`, `event`). The gateway also produces a few frames itself (ping reply, rate-limit and auth errors,
+resume result, events with their sequence numbers); the protocol gives it `{placeholder}` **templates** for
+those, so sequencing, replay and rate limiting keep working in any format. Templates are checked when a worker
+connects (rendered with hostile sample values and parsed); an invalid one gets the worker refused. The
+`sys.hello` frame is rendered by the worker, so it also follows the app's format.
+
+### MessagePack
+
+Offer the WebSocket subprotocol `wsx.msgpack` (`new WebSocket(url, ["wsx.msgpack"])`, or
+`wsx.connect(url, codec="msgpack")`) and the connection uses **binary** frames with the same structure encoded as
+MessagePack (map keys must be strings). The gateway transcodes at the edge, so workers and the topic registry only
+ever see JSON; a JSON client and a MessagePack client can share a topic. Text frames on such a connection close it
+with `1003`, undecodable frames with `1007`. `wsx.json` is accepted and is the default.
+
 ## 2. Link protocol (gateway <-> worker)
 
 Records are the same on every transport. Header (16 bytes, native endian):
@@ -104,7 +129,7 @@ Unix socket they are packed back to back.
 | 0x14 | PUBLISH | `u8 pflags (bit0 = log, bit1 = exclude), u64 exclude_conn, u16 topic_len, topic, u16 event_len, event, data (JSON)`; the gateway assigns `seq` and builds the event frame |
 | 0x15 | AUTHED | empty: `conn_id` finished authenticating (stops the auth timeout) |
 | 0x16 | COUNT_REQ | `u64 req_id, topic`: number of subscribers |
-| 0x1E | HELLO | JSON `{worker: id, token}`: first record on a new link |
+| 0x1E | HELLO | JSON `{worker, token, auth, transport, hello, hello_frame, protocol}`: first record on a new link (`protocol` carries the key names and templates; `role: "publisher"` makes it a publish-only link) |
 | 0x1F | PING | empty |
 
 ### Gateway-owned behavior (never reaches a worker)
