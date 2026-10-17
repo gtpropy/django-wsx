@@ -1,11 +1,15 @@
 //! Client-facing WebSocket server.
 
 use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Instant;
 
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, UnixListener};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
@@ -49,7 +53,16 @@ pub async fn start(cfg: Config) -> std::io::Result<Handle> {
             match tl.accept().await {
                 Ok((stream, peer)) => {
                     let _ = stream.set_nodelay(true);
-                    tokio::spawn(conn_task(stream, peer, r2.clone(), c2.clone()));
+                    // Admission control happens before any work is done for the client.
+                    let Some(slot) = r2.admit(peer.ip(), c2.max_conns, c2.max_conns_per_ip) else {
+                        drop(stream);
+                        continue;
+                    };
+                    let (r3, c3) = (r2.clone(), c2.clone());
+                    tokio::spawn(async move {
+                        conn_task(stream, peer, r3, c3).await;
+                        drop(slot);
+                    });
                 }
                 Err(e) => {
                     eprintln!("wsx-gateway: accept failed: {e}");
@@ -60,6 +73,45 @@ pub async fn start(cfg: Config) -> std::io::Result<Handle> {
     });
     Ok(Handle { ws_addr, reg })
 }
+
+/// The HTTP upgrade request is read from an untrusted peer before any framing limits apply, so cap
+/// how many bytes it may take. The cap is lifted once the handshake succeeds.
+struct Limited {
+    inner: TcpStream,
+    budget: usize,
+    open: Arc<AtomicBool>,
+}
+
+impl AsyncRead for Limited {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        let me = &mut *self;
+        if !me.open.load(Ordering::Relaxed) {
+            if me.budget == 0 {
+                return Poll::Ready(Err(std::io::Error::other("handshake too large")));
+            }
+            let before = buf.filled().len();
+            let r = Pin::new(&mut me.inner).poll_read(cx, buf);
+            let got = buf.filled().len() - before;
+            me.budget = me.budget.saturating_sub(got);
+            return r;
+        }
+        Pin::new(&mut me.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Limited {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+type Ws = WebSocketStream<Limited>;
 
 struct ReqInfo {
     path: String,
@@ -110,19 +162,23 @@ async fn conn_task(stream: TcpStream, peer: SocketAddr, reg: Arc<Registry>, cfg:
         Ok(resp)
     };
     let ws_cfg = WebSocketConfig::default().max_message_size(Some(cfg.max_frame)).max_frame_size(Some(cfg.max_frame));
-    let ws = match accept_hdr_async_with_config(stream, callback, Some(ws_cfg)).await {
-        Ok(ws) => ws,
-        Err(_) => return,
+    let open = Arc::new(AtomicBool::new(false));
+    let limited = Limited { inner: stream, budget: cfg.max_handshake_bytes, open: open.clone() };
+    // A client that never finishes the upgrade (slowloris) or sends an endless header block is dropped.
+    let ws = match tokio::time::timeout(cfg.handshake_timeout, accept_hdr_async_with_config(limited, callback, Some(ws_cfg))).await {
+        Ok(Ok(ws)) => ws,
+        _ => return,
     };
+    open.store(true, Ordering::Relaxed);
     let Some(info) = info.lock().unwrap().take() else { return };
     run_conn(ws, peer, info, reg, cfg).await;
 }
 
-async fn close_now(mut ws: WebSocketStream<TcpStream>, code: u16, reason: &str) {
+async fn close_now(mut ws: Ws, code: u16, reason: &str) {
     let _ = ws.close(Some(CloseFrame { code: CloseCode::from(code), reason: reason.into() })).await;
 }
 
-async fn run_conn(ws: WebSocketStream<TcpStream>, peer: SocketAddr, info: ReqInfo, reg: Arc<Registry>, cfg: Arc<Config>) {
+async fn run_conn(ws: Ws, peer: SocketAddr, info: ReqInfo, reg: Arc<Registry>, cfg: Arc<Config>) {
     let (Some(worker), Some((hello, auth_required))) = (reg.pick_worker(), reg.hello()) else {
         return close_now(ws, 1013, "no_workers").await;
     };

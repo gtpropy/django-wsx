@@ -298,3 +298,52 @@ async def test_worker_scribbling_on_the_ring_is_detected_and_dropped(rust_ring):
         await srv._wait_worker()
         async with connect(srv.url) as c2:
             assert json.loads(await c2.recv())["event"] == "sys.hello"
+
+
+# ------------------------------------------------------------------ handshake / admission hardening
+async def test_client_that_never_finishes_the_upgrade_is_dropped(rust_uds):
+    app = app_with_users()
+    async with rust_uds(app, extra_args=["--handshake-timeout", "0.5"]) as srv:
+        host, port = srv.url.removeprefix("ws://").rstrip("/").split(":")
+        reader, writer = await asyncio.open_connection(host, int(port))
+        writer.write(b"GET / HTTP/1.1\r\nHost: x\r\n")  # slowloris: start the request, never finish it
+        await writer.drain()
+        assert await asyncio.wait_for(reader.read(100), 3) == b""  # gateway hung up
+        writer.close()
+
+
+async def test_endless_header_block_is_cut_off_after_a_few_kib(rust_uds):
+    app = app_with_users()
+    async with rust_uds(app) as srv:
+        host, port = srv.url.removeprefix("ws://").rstrip("/").split(":")
+        reader, writer = await asyncio.open_connection(host, int(port))
+        writer.write(b"GET / HTTP/1.1\r\nHost: x\r\nX-Junk: ")
+        sent = 0
+        try:
+            while sent < 8 * 1024 * 1024:
+                writer.write(b"a" * 4096)
+                await writer.drain()
+                sent += 4096
+                await asyncio.sleep(0)
+        except (ConnectionError, OSError):
+            pass
+        assert sent < 1024 * 1024, f"gateway kept reading {sent} bytes of header"
+        writer.close()
+
+
+async def test_connection_limits_total_and_per_ip(rust_uds):
+    app = app_with_users()
+    async with rust_uds(app, extra_args=["--max-conns", "3", "--max-conns-per-ip", "2"]) as srv:
+        a = await connect(srv.url)
+        b = await connect(srv.url)
+        await a.recv()
+        await b.recv()
+        with pytest.raises((ConnectionClosed, OSError, Exception)):  # third from 127.0.0.1: refused
+            c = await connect(srv.url, open_timeout=2)
+            await asyncio.wait_for(c.recv(), 2)
+        await a.close()
+        await asyncio.sleep(0.2)
+        d = await connect(srv.url)  # the slot was released
+        assert json.loads(await d.recv())["event"] == "sys.hello"
+        await b.close()
+        await d.close()

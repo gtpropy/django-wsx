@@ -1,6 +1,7 @@
 //! Connections, topics, fan-out. Sharded locks; no lock is ever held across an await.
 
 use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
 use std::hash::{BuildHasher, RandomState};
 use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -79,6 +80,25 @@ impl ConnCore {
     }
 }
 
+/// A connection slot; released on drop.
+pub struct Admission {
+    reg: Arc<Registry>,
+    ip: IpAddr,
+}
+
+impl Drop for Admission {
+    fn drop(&mut self) {
+        let mut g = self.reg.admitted.lock().unwrap();
+        g.0 = g.0.saturating_sub(1);
+        if let Some(n) = g.1.get_mut(&self.ip) {
+            *n -= 1;
+            if *n == 0 {
+                g.1.remove(&self.ip);
+            }
+        }
+    }
+}
+
 struct Topic {
     subs: HashMap<u64, Arc<ConnCore>>,
     state: TopicState,
@@ -94,6 +114,7 @@ pub struct Registry {
     next_conn: AtomicU64,
     next_worker: AtomicU64,
     hello: RwLock<Option<(Bytes, bool)>>, // (sys.hello frame, auth required)
+    admitted: Mutex<(usize, HashMap<IpAddr, usize>)>, // (total, per ip)
 }
 
 impl Registry {
@@ -108,7 +129,23 @@ impl Registry {
             next_conn: AtomicU64::new(1),
             next_worker: AtomicU64::new(1),
             hello: RwLock::new(None),
+            admitted: Mutex::new((0, HashMap::new())),
         })
+    }
+
+    /// Admission control: refuse the connection if a limit is hit. Dropping the guard releases the slot.
+    pub fn admit(self: &Arc<Self>, ip: IpAddr, max_total: usize, max_per_ip: usize) -> Option<Admission> {
+        let mut g = self.admitted.lock().unwrap();
+        if g.0 >= max_total {
+            return None;
+        }
+        let per = g.1.entry(ip).or_insert(0);
+        if max_per_ip > 0 && *per >= max_per_ip {
+            return None;
+        }
+        *per += 1;
+        g.0 += 1;
+        Some(Admission { reg: self.clone(), ip })
     }
 
     fn topic_shard(&self, topic: &str) -> &Mutex<HashMap<String, Topic>> {
@@ -304,6 +341,20 @@ mod tests {
             reg.publish("t", "e", b"1", true, None);
         }
         assert_eq!(a.killed(), 1008);
+    }
+
+    #[test]
+    fn admission_limits_total_and_per_ip_and_release_on_drop() {
+        let reg = Registry::new(8, 100);
+        let (a, b): (IpAddr, IpAddr) = ("10.0.0.1".parse().unwrap(), "10.0.0.2".parse().unwrap());
+        let g1 = reg.admit(a, 3, 2).unwrap();
+        let _g2 = reg.admit(a, 3, 2).unwrap();
+        assert!(reg.admit(a, 3, 2).is_none(), "per-ip limit");
+        let _g3 = reg.admit(b, 3, 2).unwrap();
+        assert!(reg.admit(b, 3, 2).is_none(), "total limit");
+        drop(g1);
+        assert!(reg.admit(b, 3, 2).is_some(), "slot released");
+        assert!(reg.admit(a, 100, 0).is_some(), "0 means no per-ip limit");
     }
 
     #[test]

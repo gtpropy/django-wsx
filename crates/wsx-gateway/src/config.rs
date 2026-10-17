@@ -20,6 +20,10 @@ pub struct Config {
     pub write_timeout: Duration,
     pub idle_timeout: Duration,
     pub link_queue: usize,
+    pub handshake_timeout: Duration,
+    pub max_handshake_bytes: usize,
+    pub max_conns: usize,
+    pub max_conns_per_ip: usize,
 }
 
 impl Default for Config {
@@ -39,6 +43,10 @@ impl Default for Config {
             write_timeout: Duration::from_secs(10),
             idle_timeout: Duration::from_secs(90),
             link_queue: 4096,
+            handshake_timeout: Duration::from_secs(10),
+            max_handshake_bytes: 16 * 1024,
+            max_conns: 100_000,
+            max_conns_per_ip: 0,
         }
     }
 }
@@ -56,7 +64,10 @@ wsx-gateway [options]
   --queue N              per-connection outbound queue       (1024)
   --replay N             events kept per topic for resume    (256)
   --write-timeout SECS   close peers that stop reading       (10)
-  --idle-timeout SECS    close silent peers                  (90)";
+  --idle-timeout SECS    close silent peers                  (90)
+  --handshake-timeout S  drop clients that never finish the upgrade (10)
+  --max-conns N          total connections accepted          (100000)
+  --max-conns-per-ip N   connections per client address, 0=off (0)";
 
 impl Config {
     pub fn from_args<I: IntoIterator<Item = String>>(args: I) -> Result<Config, String> {
@@ -81,6 +92,9 @@ impl Config {
                 "--replay" => c.replay = val(&a)?.parse().map_err(|e| format!("--replay: {e}"))?,
                 "--write-timeout" => c.write_timeout = secs(&val(&a)?)?,
                 "--idle-timeout" => c.idle_timeout = secs(&val(&a)?)?,
+                "--handshake-timeout" => c.handshake_timeout = secs(&val(&a)?)?,
+                "--max-conns" => c.max_conns = val(&a)?.parse().map_err(|e| format!("--max-conns: {e}"))?,
+                "--max-conns-per-ip" => c.max_conns_per_ip = val(&a)?.parse().map_err(|e| format!("--max-conns-per-ip: {e}"))?,
                 "-h" | "--help" => return Err(USAGE.to_owned()),
                 other => return Err(format!("unknown option {other}\n{USAGE}")),
             }

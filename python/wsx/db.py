@@ -8,6 +8,7 @@ import datetime as _dt
 import hashlib
 import hmac
 import itertools
+import math
 import typing
 import uuid as _uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -92,6 +93,10 @@ class CursorSigner:
         self.secret = secret
 
     def encode(self, values: list[Any]) -> str:
+        for v in values:
+            if isinstance(v, float) and not math.isfinite(v):
+                # JSON cannot carry inf/nan; encoding would silently turn them into null and skip rows
+                raise ValueError("cannot paginate on a non-finite float value")
         body = msgspec.json.encode(values)
         sig = hmac.new(self.secret, body, hashlib.sha256).digest()[:16]
         return base64.urlsafe_b64encode(sig + body).rstrip(b"=").decode()

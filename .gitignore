@@ -12,4 +12,7 @@
 __pycache__/
 build/
 dist/
+fuzz/artifacts/
+fuzz/corpus/
+fuzz/target/
 target/
