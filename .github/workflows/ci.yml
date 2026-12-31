@@ -36,6 +36,7 @@ jobs:
       - run: uv venv --python ${{ matrix.python }} .venv-dev
       - run: uv pip install --python .venv-dev/bin/python maturin pytest pytest-asyncio hypothesis uvicorn websockets "django>=5" msgspec ruff
       - run: .venv-dev/bin/maturin develop --release
+        env: { VIRTUAL_ENV: "${{ github.workspace }}/.venv-dev" }
       - run: cargo build -p wsx-gateway   # tests look for target/debug/wsx-gateway
       - run: .venv-dev/bin/ruff check python tests
       - run: .venv-dev/bin/python -m pytest -q
