@@ -1,0 +1,40 @@
+site_name: wsx
+site_description: WebSocket-native APIs in Python
+docs_dir: docs
+theme:
+  name: readthedocs
+markdown_extensions:
+  - tables
+  - toc:
+      permalink: true
+nav:
+  - Home: index.md
+  - Getting started:
+      - Installation: installation.md
+      - Quickstart: quickstart.md
+      - Concepts: concepts.md
+  - Guides:
+      - Resources: resources.md
+      - Functions and views: functions-and-views.md
+      - Serializers and validation: serializers-validation.md
+      - Permissions and authentication: permissions-auth.md
+      - Live data: live-data.md
+      - Binary streams: binary.md
+      - Errors: errors.md
+      - Clients: clients.md
+      - Testing: testing.md
+  - Integrations:
+      - Django: django.md
+      - SQLAlchemy: sqlalchemy.md
+  - Operations:
+      - CLI and gateway: cli-and-gateway-config.md
+      - Deployment: deployment.md
+      - Security: security.md
+      - Troubleshooting: troubleshooting.md
+  - Reference:
+      - API reference: api-reference.md
+      - Protocol: protocol.md
+      - Architecture: architecture.md
+      - Benchmarks: benchmarks.md
+      - Migrating from 0.1: migration-from-0.1.md
+      - Development: development.md
