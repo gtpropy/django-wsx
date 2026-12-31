@@ -1,0 +1,20 @@
+[package]
+name = "wsx-ring"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Shared-memory SPSC ring buffer used for gateway <-> worker IPC in wsx"
+
+[features]
+tokio = ["dep:tokio"]
+
+[dependencies]
+libc = "0.2"
+tokio = { version = "1", features = ["net"], optional = true }
+
+[[bin]]
+name = "ring_echo"
+path = "src/bin/ring_echo.rs"
+test = false
+doc = false

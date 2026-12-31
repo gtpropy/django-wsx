@@ -1,0 +1,18 @@
+[package]
+name = "wsx-py"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Python bindings (wsx._core): ring link ends for workers"
+
+[lib]
+name = "_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+wsx-ring = { path = "../wsx-ring" }
+pyo3 = { version = "0.27", features = ["abi3-py311"] }
+
+[features]
+extension-module = ["pyo3/extension-module"]

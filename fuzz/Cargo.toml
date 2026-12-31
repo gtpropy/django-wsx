@@ -1,0 +1,54 @@
+[package]
+name = "wsx-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+arbitrary = { version = "1", features = ["derive"] }
+bytes = "1"
+serde_json = "1"
+wsx-core = { path = "../crates/wsx-core" }
+wsx-ring = { path = "../crates/wsx-ring" }
+
+[workspace]
+
+[[bin]]
+name = "record_decoder"
+path = "fuzz_targets/record_decoder.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "peek_frame"
+path = "fuzz_targets/peek_frame.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "payload_decode"
+path = "fuzz_targets/payload_decode.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "ring_consumer"
+path = "fuzz_targets/ring_consumer.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "ring_producer"
+path = "fuzz_targets/ring_producer.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "event_frames"
+path = "fuzz_targets/event_frames.rs"
+test = false
+doc = false
