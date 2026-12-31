@@ -94,3 +94,7 @@ class Invalid(ValueError):
 
 
 ValidationError = Invalid
+
+
+class StreamStalled(APIError):
+    code, status, default_message = "stream_stalled", 408, "The binary stream stalled"

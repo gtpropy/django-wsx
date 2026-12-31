@@ -17,6 +17,8 @@ const SHARDS: usize = 64;
 #[derive(Debug)]
 pub enum Out {
     Frame(Bytes),
+    /// A binary stream frame, delivered as one binary WebSocket message on every codec.
+    Binary(Bytes),
     Close(u16, String),
     Authed,
 }

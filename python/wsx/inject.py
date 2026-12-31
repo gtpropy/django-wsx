@@ -6,6 +6,7 @@ Resolved by annotation, once at startup (``build_plan``) and cheaply per call
 * ``Conn`` / ``Request`` / ``User``                  -> the connection, request, current user
 * a model class (``room: Room``)                    -> fetched by ``params["room"]``, scoped, 404 if missing
 * ``msgspec.Struct`` / ``Serializer`` subclass      -> the validated payload
+* ``Upload``                                        -> the bytes the client streams in (binary frames)
 * ``x: int = Depends(fn)``                          -> result of ``fn`` (itself injected)
 * plain scalars (``str``, ``int``, ``list[int]``...) -> ``params[name]`` (strictly typed)
 """
@@ -22,6 +23,7 @@ from typing import TYPE_CHECKING, Annotated, Any
 
 import msgspec
 
+from .binary import Upload
 from .conn import Conn
 from .errors import ServerError, ValidationFailed
 from .request import Request
@@ -52,7 +54,7 @@ class Depends:
 @dataclass(slots=True)
 class Param:
     name: str
-    kind: str  # request|conn|user|depends|model|struct|serializer|scalar
+    kind: str  # request|conn|user|depends|model|struct|serializer|upload|scalar
     tp: Any
     default: Any = _MISSING
     dep: Depends | None = None
@@ -119,6 +121,8 @@ def _classify(name: str, tp: Any, is_model: Callable[[Any], bool]) -> str:
     if tp is Request or (name == "request" and tp is Any):
         return "request"
     if isinstance(tp, type):
+        if issubclass(tp, Upload):
+            return "upload"
         if issubclass(tp, msgspec.Struct):
             return "struct"
         if issubclass(tp, Serializer):
@@ -158,6 +162,10 @@ async def resolve(plan: Plan, ctx: CallContext) -> dict[str, Any]:
         elif k == "model":
             have = ctx.values.get(p.name)
             v = have if isinstance(have, p.tp) else await ctx.app.fetch_model(p.tp, p.name, ctx)
+        elif k == "upload":
+            v = ctx.request.upload
+            if v is None:
+                raise ValidationFailed({p.name: ["Send this call with an integer id and then the bytes as binary frames."]})
         elif k == "struct":
             try:
                 v = msgspec.convert(params, p.tp, strict=True)

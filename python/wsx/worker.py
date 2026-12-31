@@ -91,6 +91,8 @@ class GatewayPubSub:
 
 
 INBOX_LIMIT = 10_000
+DRAIN_HIGH = 64  # queued ring records at which binary senders start waiting
+DRAIN_LOW = 16
 MAX_OUTBOX = 200_000
 RINGS_KIND = 0x05
 
@@ -133,6 +135,8 @@ class WorkerLink:
         self._inbox: collections.deque[link.Record] = collections.deque()
         self._inbox_event = asyncio.Event()
         self._paused = False
+        self._drained = asyncio.Event()  # ring transport: set while the outbox is short enough for binary senders
+        self._drained.set()
         self._loop: asyncio.AbstractEventLoop | None = None
 
     # ------------------------------------------------------------------ io
@@ -141,6 +145,8 @@ class WorkerLink:
             if self._prod is None:
                 return
             self._out.append((kind, conn, payload))
+            if len(self._out) >= DRAIN_HIGH:
+                self._drained.clear()
             if len(self._out) > MAX_OUTBOX:
                 log.error("gateway link is not draining (%d records queued); closing it", len(self._out))
                 if self._writer is not None:
@@ -159,6 +165,15 @@ class WorkerLink:
             w.close()
             return
         w.write(link.encode(kind, conn, payload))
+
+    async def drain(self) -> None:
+        """Wait until the gateway link has room again (binary senders call this after every frame)."""
+        if self.transport == "ring":
+            await self._drained.wait()
+        else:
+            w = self._writer
+            if w is not None and not w.is_closing():
+                await w.drain()
 
     # -- ring: worker -> gateway
     def _flush(self) -> None:
@@ -187,6 +202,8 @@ class WorkerLink:
                 self._out.popleft()
             if sent < len(batch):
                 break  # ring full
+        if len(self._out) <= DRAIN_LOW:
+            self._drained.set()
         if self._out:
             assert self._loop is not None
             if prod.arm():
@@ -215,6 +232,8 @@ class WorkerLink:
             for kind, flags, conn, payload in rows:
                 if kind == Kind.FRAME and not self._inbox and not self._inbox_active:
                     self._feed(conn, payload)  # hot path: no extra loop iteration
+                elif kind == Kind.BIN_IN and not self._inbox and not self._inbox_active:
+                    self._feed_binary(conn, payload)
                 else:
                     self._inbox.append(link.Record(kind, flags, conn, payload))
                     queued = True
@@ -239,6 +258,11 @@ class WorkerLink:
             conn.close(1007, "invalid_utf8")
             return
         self.app.feed(conn, text)
+
+    def _feed_binary(self, conn_id: int, payload: bytes) -> None:
+        conn = self.conns.get(conn_id)
+        if conn is not None:
+            self.app.feed_binary(conn, payload)
 
     async def _inbox_loop(self) -> None:
         while True:
@@ -354,12 +378,15 @@ class WorkerLink:
         self._space_watched = False
         self._cons = self._prod = None
         self._out.clear()
+        self._drained.set()  # nothing will drain any more: let waiting senders find out the link is gone
 
     # ------------------------------------------------------------ dispatch
     async def _dispatch(self, rec: link.Record) -> None:
         kind = rec.kind
         if kind == Kind.FRAME:
             self._feed(rec.conn, rec.payload)
+        elif kind == Kind.BIN_IN:
+            self._feed_binary(rec.conn, rec.payload)
         elif kind == Kind.CONNECT:
             await self._open_conn(rec)
         elif kind == Kind.CLOSED:
@@ -397,6 +424,8 @@ class WorkerLink:
         # Frames go straight onto the (ordered) link: no per-connection queue or task. A close is a
         # CLOSE record behind them, so everything sent before it is still delivered first.
         conn.sink = lambda frame, cid=rec.conn: self.send(Kind.SEND, cid, frame)
+        conn.sink_binary = lambda frame, cid=rec.conn: self.send(Kind.BIN_OUT, cid, frame)
+        conn.drain = self.drain
         conn.on_close = lambda c: self.send(
             Kind.CLOSE, c.id, json.dumps({"code": c.close_code, "reason": c.close_reason}).encode()
         )

@@ -14,6 +14,9 @@ pub enum Peek<'a> {
     Batch(usize),
     /// A cancel frame.
     Cancel,
+    /// A flow-control acknowledgement of a binary stream (`{"ack": id, "n": bytes}`): never rate limited,
+    /// because dropping one would stall a stream.
+    Ack,
     /// Not parseable here: the worker produces the proper error.
     Other,
 }
@@ -26,6 +29,8 @@ struct Head<'a> {
     method: Option<&'a str>,
     #[serde(borrow, default)]
     cancel: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    ack: Option<&'a RawValue>,
 }
 
 fn valid_id(raw: &str) -> bool {
@@ -55,6 +60,9 @@ pub fn peek_with<'a>(frame: &'a [u8], keys: &crate::template::PeekKeys) -> Peek<
     if map.contains_key(keys.cancel.as_str()) {
         return Peek::Cancel;
     }
+    if map.contains_key("ack") {
+        return Peek::Ack;
+    }
     let method = map
         .get(keys.method.as_str())
         .and_then(|r| serde_json::from_str::<&str>(r.get()).ok());
@@ -82,6 +90,9 @@ pub fn peek(frame: &[u8]) -> Peek<'_> {
         Ok(h) => {
             if h.cancel.is_some() {
                 return Peek::Cancel;
+            }
+            if h.ack.is_some() {
+                return Peek::Ack;
             }
             match h.method {
                 Some(m) => Peek::Call {
@@ -184,6 +195,9 @@ mod tests {
         );
         assert_eq!(peek(b"[]"), Peek::Batch(1));
         assert_eq!(peek(br#"{"cancel": 3}"#), Peek::Cancel);
+        assert_eq!(peek(br#"{"ack": 3, "n": 65536}"#), Peek::Ack);
+        let k = crate::template::PeekKeys::default();
+        assert_eq!(peek_with(br#"{"ack": 3, "n": 1}"#, &k), Peek::Ack);
         for junk in [
             &b"not json"[..],
             b"",

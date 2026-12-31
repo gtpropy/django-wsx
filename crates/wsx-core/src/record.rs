@@ -16,9 +16,13 @@ pub mod kind {
     pub const QUERY_RES: u8 = 0x04;
     /// A topic the worker listens to was published to: payload is `u16 topic_len, topic` (no frame).
     pub const EVENT: u8 = 0x06;
+    /// A binary stream frame from the client (`0xC1 | flags | u32 id | payload`), forwarded verbatim.
+    pub const BIN_IN: u8 = 0x07;
     pub const PONG: u8 = 0x0F;
     // worker -> gateway
     pub const SEND: u8 = 0x10;
+    /// Deliver these bytes to the client as one binary WebSocket message (a stream frame).
+    pub const BIN_OUT: u8 = 0x17;
     pub const CLOSE: u8 = 0x11;
     pub const SUBSCRIBE: u8 = 0x12;
     pub const UNSUBSCRIBE: u8 = 0x13;

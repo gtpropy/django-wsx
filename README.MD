@@ -69,6 +69,11 @@ python manage.py wsx run --workers 4            # Rust gateway + 4 Python worker
 * ✅ **Also available**: `@app.on("method")` functions with typed-parameter injection (`msgspec.Struct`, `Depends`),
   `APIView` with `get/post/...`, `Response(data, meta=...)`, `Raw(...)` for any frame shape, `envelope=False`, streaming
   handlers (`async def` generators), batches, cancellation.
+* ✅ **Binary streams**: `Upload` parameters and `bytes`-yielding generators move files, audio and images as raw
+  WebSocket binary frames (no base64), flow-controlled by acks, same frames on JSON and MessagePack connections, with
+  Python and TypeScript clients (`await c.upload("files.put", path)`, `for await (const b of c.api.files.get(...))`);
+  guide: [docs/binary.md](docs/binary.md).
+  About 4x the upload and 2.6x the download throughput of base64-in-JSON ([docs/benchmarks.md](docs/benchmarks.md)).
 * ✅ **Live queries**: `rooms.query` returns a snapshot, then diffs (added/updated/removed/order) as rows enter, change or
   leave a filtered window, re-checked against the user's permissions and scope on every refresh, across workers.
 * ✅ **Realtime**: topics with gateway-assigned sequence numbers, `sys.resume` replay, ephemeral events (`emit`),

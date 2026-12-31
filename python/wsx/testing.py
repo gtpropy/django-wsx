@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import itertools
 from collections import deque
+from collections.abc import AsyncIterator
 from typing import Any
 
+from . import binary
 from .protocol import decode, encode
 from .remote import AttrDict, RemoteError, wrap
 
@@ -38,6 +40,9 @@ class TestClient:
         self._new = asyncio.Event()
         self.raw: deque[Any] = deque()
         self.hello: AttrDict | None = None
+        self._streams: dict[int, asyncio.Queue[Any]] = {}  # downloads: call id -> bytes / None (done) / error
+        self._acked: dict[int, int] = {}  # uploads: call id -> bytes the server says it consumed
+        self._ack_event = asyncio.Event()
 
     async def __aenter__(self) -> "TestClient":
         self.conn = self.app.new_conn(**self._conn_kw)
@@ -45,6 +50,10 @@ class TestClient:
             self.conn.set_user(self._user)
         await self.app.connect(self.conn)
         self._pump_task = asyncio.create_task(self._pump())
+        for _ in range(100):  # let the pump see sys.hello so `hello` is usable straight away
+            if self.hello is not None:
+                break
+            await asyncio.sleep(0)
         return self
 
     async def __aexit__(self, *exc: Any) -> None:
@@ -56,7 +65,24 @@ class TestClient:
             raw = await self.conn.queue.get()
             if not raw:
                 continue
+            if isinstance(raw, binary.BinaryFrame):
+                cid, _flags, payload = binary.parse(raw)
+                q = self._streams.get(cid)
+                if q is not None:
+                    q.put_nowait(payload)
+                continue
             frame = decode(raw)
+            if isinstance(frame, dict) and "ack" in frame:
+                self._acked[frame["ack"]] = frame["n"]
+                self._ack_event.set()
+                continue
+            if isinstance(frame, dict) and frame.get("id") in self._streams:
+                q = self._streams[frame["id"]]
+                if frame.get("done"):
+                    q.put_nowait(None)
+                elif "error" in frame:
+                    q.put_nowait(RemoteError(frame["error"]))
+                continue
             if not isinstance(frame, dict):
                 self.raw.append(frame)
             elif "event" in frame:
@@ -94,6 +120,63 @@ class TestClient:
         if "error" in out:
             raise RemoteError(out["error"])
         return wrap(out["result"])
+
+    async def upload(
+        self, method: str, data: Any, *, chunk: int | None = None, _timeout: float = 10.0, **params: Any
+    ) -> Any:
+        """Call ``method`` and stream ``data`` (bytes, or an (async) iterable of bytes) to it as binary frames,
+        honouring the server's flow-control window. Returns the call's result."""
+        cid = next(self._ids)
+        fut: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+        self._pending[cid] = fut
+        await self.app.receive(self.conn, encode({"id": cid, "method": method, "params": params}))
+        hello = (self.hello or {}).get("binary") or {}
+        window = hello.get("window", 1 << 20)
+        size = chunk or hello.get("chunk", 60 * 1024)
+        sent = 0
+        async for piece in binary.pieces(data, size):
+            while sent > 0 and sent - self._acked.get(cid, 0) + len(piece) > window and not fut.done():
+                self._ack_event.clear()
+                await asyncio.wait_for(self._ack_event.wait(), _timeout)
+            if fut.done():
+                break  # the server already answered (usually an error): stop sending
+            self.app.feed_binary(self.conn, binary.frame(cid, piece))
+            sent += len(piece)
+            await asyncio.sleep(0)
+        if not fut.done():
+            self.app.feed_binary(self.conn, binary.frame(cid, b"", binary.FIN))
+        out = await asyncio.wait_for(fut, _timeout)
+        if "error" in out:
+            raise RemoteError(out["error"])
+        return wrap(out["result"])
+
+    async def download(
+        self, method: str, *, window: int | None = None, _timeout: float = 5.0, **params: Any
+    ) -> AsyncIterator[bytes]:
+        """Call a method that streams bytes and yield them as they arrive. With ``window`` the client acks as it
+        consumes, so the server never has more than ``window`` bytes in flight."""
+        cid = next(self._ids)
+        q: asyncio.Queue[Any] = asyncio.Queue()
+        self._streams[cid] = q
+        frame: dict[str, Any] = {"id": cid, "method": method, "params": params}
+        if window:
+            frame["window"] = window
+        try:
+            await self.app.receive(self.conn, encode(frame))
+            consumed = acked = 0
+            while True:
+                item = await asyncio.wait_for(q.get(), _timeout)
+                if item is None:
+                    return
+                if isinstance(item, RemoteError):
+                    raise item
+                consumed += len(item)
+                yield item
+                if window and consumed - acked >= max(window // 4, 1):
+                    acked = consumed
+                    await self.app.receive(self.conn, encode({"ack": cid, "n": consumed}))
+        finally:
+            self._streams.pop(cid, None)
 
     async def batch(self, *calls: tuple[str, dict[str, Any]], _timeout: float = 5.0) -> list[Any]:
         """Send one batch frame. Returns results in call order; errors are returned, not raised."""

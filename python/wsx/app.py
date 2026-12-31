@@ -15,9 +15,10 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 
+from . import binary, inject, permissions
 from . import db as db_mod
-from . import inject, permissions
 from .authentication import AuthBackend
+from .binary import Binary, Credit, Upload
 from .conn import Conn
 from .errors import (
     APIError,
@@ -32,7 +33,7 @@ from .errors import (
     Unauthenticated,
     ValidationFailed,
 )
-from .protocol import JSON_RPC, Call, Cancel, Protocol, Raw, Response
+from .protocol import JSON_RPC, Ack, Call, Cancel, Protocol, Raw, Response
 from .pubsub import PubSub
 from .request import Request
 from .route import Route
@@ -63,6 +64,25 @@ def _compile_pattern(pattern: str) -> re.Pattern[str]:
         last = m.end()
     out.append(re.escape(pattern[last:]))
     return re.compile("^" + "".join(out) + "$")
+
+
+def binary_shape(fn: Callable[..., Any]) -> tuple[Upload | None, bool]:
+    """``(upload template, streams bytes out)`` read from a handler's signature, without resolving models."""
+    import typing
+    from collections.abc import AsyncGenerator, AsyncIterator
+
+    try:
+        hints = typing.get_type_hints(fn)
+    except Exception:  # forward references to names that do not exist yet: fall back to the raw annotations
+        hints = dict(getattr(fn, "__annotations__", {}))
+    template: Upload | None = None
+    for name, p in inspect.signature(fn).parameters.items():
+        tp = hints.get(name)
+        if (isinstance(tp, type) and issubclass(tp, Upload)) or (isinstance(tp, str) and tp.split("[")[0].endswith("Upload")):
+            template = p.default if isinstance(p.default, Upload) else Upload()
+    ret = hints.get("return")
+    downloads = typing.get_origin(ret) in (AsyncIterator, AsyncGenerator) and typing.get_args(ret)[:1] in ((bytes,), (bytearray,), (memoryview,))
+    return template, bool(downloads)
 
 
 class Group:
@@ -105,10 +125,15 @@ class WSX:
         max_result: int = 512 * 1024,
         protocol: Protocol | None = None,
         path: str | None = None,
+        binary_window: int = 1024 * 1024,
+        binary_chunk: int = 64 * 1024,
+        binary_stall: float = 30.0,
     ) -> None:
         if path is not None and (not path.startswith("/") or "?" in path or "#" in path):
             raise ValueError("path must start with '/' and contain no query, e.g. WSX(path='/ws/')")
         self.path = path  # None: upgrades are accepted on any URL
+        # binary streams: unacknowledged bytes allowed in flight, size of the frames we send, ack patience
+        self.binary_window, self.binary_chunk, self.binary_stall = binary_window, binary_chunk, binary_stall
         self.protocol = protocol or JSON_RPC
         self.backend = db
         if db is not None:
@@ -227,11 +252,14 @@ class WSX:
 
             from .schema import plan_schema
 
+            template, downloads = binary_shape(fn)
+            meta: dict[str, Any] = {"perms": repr(perm) if perm is not None else "-", "kind": "function"}
+            if template is not None or downloads:
+                meta["binary"] = "both" if template is not None and downloads else "upload" if template is not None else "download"
             self.add_route(
                 Route(name, run, auth=auth, rate=as_rate(rate), lane=lane or "", idempotent=idempotent,
                       envelope=envelope, source=fn, doc=inspect.getdoc(fn) or "",
-                      schema=lambda: plan_schema(self, self.plan_for(fn)),
-                      meta={"perms": repr(perm) if perm is not None else "-", "kind": "function"})
+                      schema=lambda: plan_schema(self, self.plan_for(fn)), upload=template, meta=meta)
             )
             return fn
 
@@ -279,6 +307,7 @@ class WSX:
             "timeout": self.auth_timeout,
             "codecs": ["json"],
             "limits": {"frame": self.max_frame, "inflight": self.inflight},
+            "binary": {"window": self.binary_window, "chunk": min(self.binary_chunk, max(self.max_frame - binary.HEADER.size, 1))},
         }
 
     async def connect(self, conn: Conn, *, hello: bool = True) -> None:
@@ -300,6 +329,8 @@ class WSX:
         conn.gone = True
         for task in list(conn.inflight.values()):
             task.cancel()
+        conn.uploads.clear()
+        conn.downloads.clear()
         self.pubsub.drop(conn)
         if self._live_queries is not None:
             self._live_queries.drop_conn(conn)
@@ -332,6 +363,11 @@ class WSX:
                 if task is not None:
                     task.cancel()
                 continue
+            if isinstance(f, Ack):
+                credit = conn.downloads.get(f.id)
+                if credit is not None:
+                    credit.ack(f.n)
+                continue
             if self.conn_rate is not None:
                 retry = self.limiter.check(f"c{conn.id}", self.conn_rate)
                 if retry is not None:
@@ -344,9 +380,43 @@ class WSX:
             if key in conn.inflight:
                 self._error(conn, f, InvalidRequest("duplicate in-flight id"))
                 continue
+            if not self._open_streams(conn, f):
+                continue
             task = asyncio.create_task(self._handle(conn, f, key))
             if not task.done():  # under an eager task factory a short handler has already finished
                 conn.inflight[key] = task
+
+    def _open_streams(self, conn: Conn, call: Call) -> bool:
+        """Register the byte stream(s) of a call *before* its handler runs, so frames that follow find them."""
+        route = self.routes.get(call.method)
+        if route is not None and route.upload is not None and (conn.authenticated or not route.auth):
+            try:
+                cid = binary.stream_id(call.id)
+            except APIError as e:
+                self._error(conn, call, e)
+                return False
+            if cid in conn.uploads:
+                self._error(conn, call, InvalidRequest("duplicate in-flight id"))
+                return False
+            conn.uploads[cid] = route.upload._bind(lambda n, c=cid: conn.enqueue(self.protocol.ack(c, n)), self.binary_window)
+        if call.window and isinstance(call.id, int) and not isinstance(call.id, bool) and 0 <= call.id <= binary.MAX_ID:
+            window = min(max(call.window, 1), 16 * binary.MB)
+            conn.downloads[call.id] = Credit(window, self.binary_stall)
+        return True
+
+    def feed_binary(self, conn: Conn, data: bytes) -> None:
+        """Accept one binary stream frame from a client (never awaits)."""
+        if len(data) > self.max_frame:
+            conn.close(1009, "frame_too_large")
+            return
+        try:
+            cid, flags, payload = binary.parse(data)
+        except APIError:
+            conn.close(1003, "bad_binary_frame")
+            return
+        up = conn.uploads.get(cid)
+        if up is not None:  # late frames for a finished or cancelled call are simply dropped
+            up.feed(payload, bool(flags & binary.FIN))
 
     def _error(self, conn: Conn, call: Call, err: APIError) -> None:
         if call.id is not None:
@@ -355,6 +425,7 @@ class WSX:
     # --------------------------------------------------------------- dispatch
     async def _handle(self, conn: Conn, call: Call, key: Any) -> None:
         request = Request(self, conn, call.method, call.params, call.id, call.key, call.trace)
+        request.upload = conn.uploads.get(call.id) if isinstance(call.id, int) else None
         try:
             if call.method.startswith("sys."):
                 result: Any = await self._sys(conn, call)
@@ -391,6 +462,9 @@ class WSX:
                 conn.enqueue(self.protocol.error(call.id, ServerError(), trace))
         finally:
             conn.inflight.pop(key, None)
+            if isinstance(call.id, int):
+                conn.uploads.pop(call.id, None)
+                conn.downloads.pop(call.id, None)
             conn.apply_pending_close()
 
     def _check_rate(self, conn: Conn, route: Route) -> None:
@@ -444,10 +518,17 @@ class WSX:
             if inspect.isasyncgen(result):
                 try:
                     async for chunk in result:
-                        conn.enqueue(self.protocol.chunk(call.id, chunk))
+                        if isinstance(chunk, (bytes, bytearray, memoryview)):
+                            if not await self._send_binary(conn, call, chunk):
+                                return
+                        else:
+                            conn.enqueue(self.protocol.chunk(call.id, chunk))
                 finally:
                     await result.aclose()
                 conn.enqueue(self.protocol.done(call.id))
+            elif isinstance(result, Binary):
+                if await self._send_binary(conn, call, result.data):
+                    conn.enqueue(self.protocol.done(call.id))
             elif isinstance(result, Response):
                 conn.enqueue(self.protocol.result(call.id, result.data, result.meta))
             elif route is not None and not route.envelope:
@@ -456,6 +537,21 @@ class WSX:
                 conn.enqueue(self._bounded(call, self.protocol.result(call.id, result)))
         except TypeError:
             raise ServerError() from None
+
+    async def _send_binary(self, conn: Conn, call: Call, data: bytes | bytearray | memoryview) -> bool:
+        """Send ``data`` as binary stream frames, honouring the client's window. ``False``: the client is gone."""
+        cid = binary.stream_id(call.id)
+        credit = conn.downloads.get(cid)
+        view, size = memoryview(data), self.binary_chunk
+        for off in range(0, len(view), size):
+            piece = view[off : off + size]
+            if credit is not None:
+                await credit.reserve(len(piece))
+            try:
+                await conn.write_binary(binary.frame(cid, piece))
+            except ConnectionError:
+                return False
+        return True
 
     def _bounded(self, call: Call, frame: bytes) -> bytes:
         """A result larger than ``max_result`` becomes an error: it could never cross the gateway link."""

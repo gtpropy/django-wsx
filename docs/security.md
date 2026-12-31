@@ -78,6 +78,14 @@ Reproduce: `cargo +nightly miri test -p wsx-core`;
   (docs/architecture.md); their peer links are authenticated by a shared token and **plaintext unless you pass
   `--cluster-cert/--cluster-key/--cluster-ca`**, so run an unencrypted mesh only on a private network.
 * **Signal-forwarded live events** omit `@computed` fields and `online`.
+* **Binary streams.** Frames are bounded by `max_frame` and refused before authentication (4400) or when malformed
+  (1003). Uploads are capped per call (`Upload(max=...)`, default 16 MiB), must follow the flow-control window
+  (2x overrun fails the call), and time out when the sender goes quiet (`Upload(idle=...)`, 30 s). Frames for
+  unknown calls are dropped without allocation. Binary frames are *not* charged to the per-connection call-rate
+  limit (a transfer is many frames), so a client can use its full bandwidth up to the gateway; bound that with
+  `--max-conns-per-ip` and your network. Enabling `--compress` also deflates binary frames, which wastes CPU on
+  already-compressed data. A handler that saves uploads must choose its own file names: never use a
+  client-supplied name as a path.
 * **Cookie authentication** is only as safe as your Origin allowlist. Keep it exact.
 * The pure-Python reference gateway is for development and tests, not for load.
 * **`permessage-deflate` is opt-in (`--compress`).** Compressing attacker-influenced text next to secrets leaks
@@ -86,7 +94,7 @@ Reproduce: `cargo +nightly miri test -p wsx-core`;
   user-controlled text on a compressed connection. `--max-frame` is enforced on the inflated payload, so
   decompression bombs close the connection with 1009 (regression-tested). The WebSocket layer is `hyper` + `yawc`
   (MPL-2.0, compatible with linking from Apache-2.0).
-* Free-threaded Python (3.14t): `wsx._core` declares `gil_used = false`; the suite passes there (298 passed; the 45
+* Free-threaded Python (3.14t): `wsx._core` declares `gil_used = false`; the suite passes there (345 passed; the 45
   SQLAlchemy-backed tests are skipped because greenlet segfaults on that interpreter). Threaded workers each own
   their app, so application state is not shared; module-level singletons (codecs, current backend, DB executor) are
   per-thread. User code that shares objects between handlers must still be thread-safe under real parallelism.

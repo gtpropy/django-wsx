@@ -9,6 +9,8 @@ from typing import Any
 
 import msgspec
 
+from .binary import BinaryFrame
+
 log = logging.getLogger("wsx.asgi")
 
 
@@ -79,6 +81,13 @@ def make_asgi(app: Any) -> Callable[..., Any]:
                     conn.close()
                     return
                 data = msg.get("text")
+                raw = msg.get("bytes")
+                if raw is not None and raw[:1] == b"\xc1":  # a binary stream frame (any codec)
+                    if not (conn.authenticated or not app.auth_backends):
+                        conn.close(4400, "binary_not_allowed")
+                        return
+                    app.feed_binary(conn, raw)
+                    continue
                 if msgpack:  # MessagePack connections speak binary frames only; the app sees JSON
                     raw = msg.get("bytes")
                     if raw is None:
@@ -95,12 +104,10 @@ def make_asgi(app: Any) -> Callable[..., Any]:
                         conn.close(1007, "invalid_msgpack")
                         return
                 elif data is None:
-                    data = msg.get("bytes")
-                    if data is None:
+                    if raw is None:
                         continue
-                    if not conn.authenticated:
-                        conn.close(4400, "binary_not_allowed")
-                        return
+                    conn.close(4400 if not conn.authenticated else 1003, "binary_not_allowed" if not conn.authenticated else "bad_binary_frame")
+                    return
                 await app.receive(conn, data)
 
         tasks = [asyncio.create_task(c()) for c in (writer, reader, watchdog)]
@@ -127,6 +134,8 @@ def make_asgi(app: Any) -> Callable[..., Any]:
 
 
 def _outgoing(frame: bytes, msgpack: bool) -> dict[str, Any]:
+    if isinstance(frame, BinaryFrame):
+        return {"type": "websocket.send", "bytes": bytes(frame)}
     if msgpack:
         return {"type": "websocket.send", "bytes": msgspec.msgpack.encode(msgspec.json.decode(frame))}
     return {"type": "websocket.send", "text": frame.decode()}

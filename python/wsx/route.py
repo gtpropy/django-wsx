@@ -21,6 +21,7 @@ class Route:
     lane: str = ""
     idempotent: bool = False
     envelope: bool = True
+    upload: Any = None  # an Upload template if the method streams bytes in
     source: Any = None
     doc: str = ""
     meta: dict[str, Any] = field(default_factory=dict)

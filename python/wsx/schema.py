@@ -141,7 +141,7 @@ def plan_schema(app: Any, plan: Plan, _seen: set[Any] | None = None) -> dict[str
     required: list[str] = []
     seen = _seen or set()
     for p in plan.params:
-        if p.kind in ("request", "conn", "user"):
+        if p.kind in ("request", "conn", "user", "upload"):
             continue
         if p.kind == "depends":
             assert p.dep is not None
@@ -217,6 +217,7 @@ def build_schema(app: Any) -> dict[str, Any]:
             "envelope": route.envelope,
             "params": s["params"],
             "result": s.get("result", ANY),
+            **({"binary": route.meta["binary"]} if route.meta.get("binary") else {}),
         }
     events: dict[str, Any] = {}
     for comp in app._compiled.values():
@@ -227,6 +228,7 @@ def build_schema(app: Any) -> dict[str, Any]:
         "wsx": "2",
         "info": {"title": getattr(app, "title", "wsx app"), "version": getattr(app, "version", "0")},
         "limits": {"frame": app.max_frame, "inflight": app.inflight},
+        "binary": {"window": app.binary_window, "chunk": app.binary_chunk},
         "methods": {**SYSTEM_METHODS, **methods},
         "events": events,
         "channels": [c.pattern for c in app.channels],

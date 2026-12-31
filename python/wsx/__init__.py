@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from .app import WSX, Group
 from .authentication import JWTAuth, StaticTokenAuth, encode_jwt
+from .binary import MB, Binary, Upload
 from .client import Client, connect
 from .conn import Conn
 from .errors import (
@@ -62,7 +63,7 @@ __all__ = [
     "GenericViewSet", "ModelViewSet", "ReadOnlyModelViewSet", "ViewSet", "Router", "SimpleRouter", "DefaultRouter",
     "ModelSerializer", "Serializer", "RemoteError", "Client", "connect",
     "WSX", "Group", "Resource", "APIView", "Cursor", "Live", "action", "computed", "validate",
-    "Conn", "Request", "Response", "Raw", "Depends", "User",
+    "Conn", "Request", "Response", "Raw", "Depends", "User", "Upload", "Binary", "MB",
     "Permission", "Owner", "anyone", "authed", "staff", "owner", "perm", "Rate",
     "JWTAuth", "StaticTokenAuth", "encode_jwt",
     "APIError", "Conflict", "Forbidden", "Invalid", "InvalidRequest", "MethodNotFound", "NotFound",

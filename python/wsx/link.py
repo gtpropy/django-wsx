@@ -19,9 +19,11 @@ class Kind:
     CLOSED = 0x03
     QUERY_RES = 0x04
     EVENT = 0x06  # a topic this worker listens to was published to
+    BIN_IN = 0x07  # a binary stream frame from the client, verbatim
     PONG = 0x0F
     # worker -> gateway
     SEND = 0x10
+    BIN_OUT = 0x17  # deliver these bytes to the client as one binary WebSocket message
     CLOSE = 0x11
     SUBSCRIBE = 0x12
     UNSUBSCRIBE = 0x13

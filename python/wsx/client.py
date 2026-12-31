@@ -26,6 +26,7 @@ from typing import Any
 
 import msgspec
 
+from . import binary
 from .remote import AttrDict, RemoteError, wrap
 
 __all__ = ["Client", "LiveQuery", "connect", "RemoteError"]
@@ -222,6 +223,9 @@ class Client:
         self.reconnects = 0
         self._restoring: asyncio.Task[None] | None = None
         self._live: set[LiveQuery] = set()
+        self._downloads: dict[int, asyncio.Queue[Any]] = {}  # call id -> bytes | None (done) | Exception
+        self._upload_acks: dict[int, int] = {}  # call id -> bytes the server has consumed
+        self._upload_event = asyncio.Event()
 
     # ---------------------------------------------------------------- lifecycle
     async def __aenter__(self) -> "Client":
@@ -285,7 +289,10 @@ class Client:
         while not self._closed:
             try:
                 async for raw in self._ws:
-                    self._on_frame(self._unpack(raw))
+                    if isinstance(raw, bytes) and raw[:1] == b"\xc1":
+                        self._on_binary(raw)
+                    else:
+                        self._on_frame(self._unpack(raw))
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -331,8 +338,28 @@ class Client:
         except Exception:
             pass
 
+    def _on_binary(self, raw: bytes) -> None:
+        try:
+            cid, _flags, payload = binary.parse(raw)
+        except Exception:
+            return
+        q = self._downloads.get(cid)
+        if q is not None:
+            q.put_nowait(payload)
+
     def _on_frame(self, f: Any) -> None:
         if not isinstance(f, dict):
+            return
+        if "ack" in f:
+            self._upload_acks[f["ack"]] = f.get("n", 0)
+            self._upload_event.set()
+            return
+        q = self._downloads.get(f.get("id"))
+        if q is not None:  # the end (or failure) of a binary download
+            if "error" in f:
+                q.put_nowait(RemoteError(f["error"]))
+            elif f.get("done") or "result" in f:
+                q.put_nowait(None)
             return
         if "event" in f:
             seq, topic = f.get("seq", 0), f.get("topic")
@@ -357,6 +384,9 @@ class Client:
             if not fut.done():
                 fut.set_exception(exc)
         self._pending.clear()
+        for q in self._downloads.values():
+            q.put_nowait(exc)
+        self._upload_event.set()  # senders re-check and find their call failed
 
     async def _call_raw(self, method: str, params: dict[str, Any], key: str | None = None) -> Any:
         cid = next(self._ids)
@@ -381,6 +411,92 @@ class Client:
         if not self._ready.is_set():
             await asyncio.wait_for(self._ready.wait(), self.call_timeout)
         return await self._call_raw(method, params, _key)
+
+    async def upload(self, method: str, data: Any, *, chunk: int | None = None, _key: str | None = None, **params: Any) -> Any:
+        """Call ``method`` and stream ``data`` to it as raw binary frames (no base64, no JSON).
+
+        ``data`` is ``bytes``, a path, a binary file object, or a (sync/async) iterable of ``bytes``. The sender
+        honours the server's flow-control window, so memory stays bounded however large the source is.
+        """
+        if not self._ready.is_set():
+            await asyncio.wait_for(self._ready.wait(), self.call_timeout)
+        hello = (self.hello or {}).get("binary") or {}
+        window = int(hello.get("window", 1 << 20))
+        size = min(chunk or int(hello.get("chunk", 60 * 1024)), int(hello.get("chunk", 60 * 1024)))
+        cid = next(self._ids)
+        fut: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+        fut.chunks = []  # type: ignore[attr-defined]
+        self._pending[cid] = fut
+        frame: dict[str, Any] = {"id": cid, "method": method, "params": params}
+        if _key:
+            frame["key"] = _key
+        try:
+            await self._ws.send(self._pack(frame))
+            sent = 0
+            async for piece in binary.pieces(data, size):
+                while sent > 0 and sent + len(piece) - self._upload_acks.get(cid, 0) > window and not fut.done():
+                    self._upload_event.clear()
+                    await asyncio.wait_for(self._upload_event.wait(), self.call_timeout)
+                if fut.done():
+                    break  # answered early (normally an error such as payload_too_large): stop sending
+                await self._ws.send(binary.frame(cid, piece))
+                sent += len(piece)
+            if not fut.done():
+                await self._ws.send(binary.frame(cid, b"", binary.FIN))
+            f = await asyncio.wait_for(fut, self.call_timeout)
+        finally:
+            self._pending.pop(cid, None)
+            self._upload_acks.pop(cid, None)
+        return wrap(f["result"]) if "result" in f else wrap(fut.chunks)  # type: ignore[attr-defined]
+
+    async def download(self, method: str, *, window: int | None = None, **params: Any) -> AsyncIterator[bytes]:
+        """Call a method that streams bytes and yield them as they arrive (raises ``RemoteError`` on failure).
+
+        The client acknowledges what it has consumed, so the server never has more than ``window`` bytes in
+        flight (default: the server's advertised window); abandoning the iterator cancels the call.
+        """
+        if not self._ready.is_set():
+            await asyncio.wait_for(self._ready.wait(), self.call_timeout)
+        hello = (self.hello or {}).get("binary") or {}
+        window = window if window is not None else int(hello.get("window", 1 << 20))
+        cid = next(self._ids)
+        q: asyncio.Queue[Any] = asyncio.Queue()
+        self._downloads[cid] = q
+        finished = False
+        try:
+            await self._ws.send(self._pack({"id": cid, "method": method, "params": params, "window": window}))
+            consumed = acked = 0
+            while True:
+                item = await asyncio.wait_for(q.get(), self.call_timeout)
+                if item is None:
+                    finished = True
+                    return
+                if isinstance(item, Exception):
+                    finished = True
+                    raise item
+                consumed += len(item)
+                yield item
+                if window and consumed - acked >= max(window // 4, 1):
+                    acked = consumed
+                    await self._ws.send(self._pack({"ack": cid, "n": consumed}))
+        finally:
+            self._downloads.pop(cid, None)
+            if not finished and self._ready.is_set():
+                with contextlib.suppress(Exception):
+                    await self._ws.send(self._pack({"cancel": cid}))
+
+    async def download_to(self, path: Any, method: str, **params: Any) -> int:
+        """Stream a download into a file (written in a thread); returns the byte count."""
+        loop = asyncio.get_running_loop()
+        f = await loop.run_in_executor(None, open, path, "wb")
+        total = 0
+        try:
+            async for chunk in self.download(method, **params):
+                total += len(chunk)
+                await loop.run_in_executor(None, f.write, chunk)
+        finally:
+            await loop.run_in_executor(None, f.close)
+        return total
 
     async def notify(self, method: str, **params: Any) -> None:
         await self._ready.wait()

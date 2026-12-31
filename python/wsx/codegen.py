@@ -82,6 +82,37 @@ export interface ClientOptions {
 
 type Pending = { resolve: (v: any) => void; reject: (e: unknown) => void; timer: any; chunks: unknown[] };
 
+/** Anything `upload` can send: bytes, a Blob/File, a ReadableStream, or a (sync/async) iterable of byte chunks. */
+export type BinarySource =
+  | Uint8Array | ArrayBuffer | Blob
+  | ReadableStream<Uint8Array> | AsyncIterable<Uint8Array> | Iterable<Uint8Array>;
+
+async function* binaryPieces(data: BinarySource, size: number): AsyncGenerator<Uint8Array> {
+  const cut = function* (u: Uint8Array) { for (let o = 0; o < u.length; o += size) yield u.subarray(o, o + size); };
+  if (data instanceof Uint8Array) { yield* cut(data); return; }
+  if (data instanceof ArrayBuffer) { yield* cut(new Uint8Array(data)); return; }
+  if (typeof Blob !== "undefined" && data instanceof Blob) {
+    for (let o = 0; o < data.size; o += size) yield new Uint8Array(await data.slice(o, o + size).arrayBuffer());
+    return;
+  }
+  if (typeof ReadableStream !== "undefined" && data instanceof ReadableStream) {
+    const reader = data.getReader();
+    try { for (;;) { const { done, value } = await reader.read(); if (done) return; yield* cut(value); } }
+    finally { reader.releaseLock(); }
+  }
+  if (Symbol.asyncIterator in (data as object)) { for await (const part of data as AsyncIterable<Uint8Array>) yield* cut(part); return; }
+  for (const part of data as Iterable<Uint8Array>) yield* cut(part);
+}
+
+/** One binary stream frame: `0xC1 | flags | u32 id (big endian) | payload`. */
+function streamFrame(id: number, payload: Uint8Array, fin: boolean): Uint8Array {
+  const out = new Uint8Array(6 + payload.length);
+  out[0] = 0xc1; out[1] = fin ? 1 : 0;
+  new DataView(out.buffer).setUint32(2, id);
+  out.set(payload, 6);
+  return out;
+}
+
 export class LiveQuery {
   client: WsxClient; resource: string; params: Record<string, unknown>; onChange: (items: any[], kind: string) => void;
   qid = ""; topic = ""; closedError: unknown = null;
@@ -125,6 +156,9 @@ export class WsxClient {
   _closed = false;
   _backoff = 200;
   _live = new Set<LiveQuery>();
+  _downloads = new Map<number, { push: (x: Uint8Array | Error | null) => void }>();
+  _acks = new Map<number, number>();
+  _ackWaiters = new Set<() => void>();
 
   constructor(url: string, opts: ClientOptions = {}) {
     this.url = url;
@@ -151,7 +185,9 @@ export class WsxClient {
       this._ws = ws;
       let opened = false;
       let authId = -1;
+      ws.binaryType = "arraybuffer";
       ws.onmessage = (m: { data: unknown }) => {
+        if (typeof m.data !== "string") { this._onBinary(m.data); return; }
         const f = JSON.parse(String(m.data));
         if (!opened) {
           if (f.event === "sys.hello") {
@@ -203,7 +239,25 @@ export class WsxClient {
     } catch { /* the next disconnect retries */ }
   }
 
+  _onBinary(data: unknown): void {
+    const u = data instanceof ArrayBuffer ? new Uint8Array(data) : ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : null;
+    if (!u || u.length < 6 || u[0] !== 0xc1) return;
+    const id = new DataView(u.buffer, u.byteOffset).getUint32(2);
+    this._downloads.get(id)?.push(u.subarray(6));
+  }
+
   _onFrame(f: any): void {
+    if (f.ack !== undefined) {
+      this._acks.set(f.ack, f.n ?? 0);
+      this._ackWaiters.forEach((w) => w());
+      return;
+    }
+    const dl = this._downloads.get(f.id);
+    if (dl) {
+      if (f.error) dl.push(new RpcError(f.error));
+      else if (f.done || "result" in f) dl.push(null);
+      return;
+    }
     if (f.event !== undefined) {
       for (const lq of this._live) lq._offer(f);
       if (f.seq && f.topic) this._seq.set(f.topic, Math.max(this._seq.get(f.topic) ?? 0, f.seq));
@@ -225,6 +279,82 @@ export class WsxClient {
 
   _failAll(err: Error): void {
     for (const [id, p] of this._pending) { clearTimeout(p.timer); p.reject(err); this._pending.delete(id); }
+    for (const dl of this._downloads.values()) dl.push(err);
+    this._ackWaiters.forEach((w) => w());
+  }
+
+  /**
+   * Stream `data` to a method as raw binary frames (no base64). Resolves with the call's result. Flow-controlled:
+   * at most the server's window of unacknowledged bytes is ever in flight.
+   */
+  async upload(method: string, params: unknown, data: BinarySource, opts: { chunk?: number; key?: string } = {}): Promise<any> {
+    const hello = this.hello?.binary ?? {};
+    const window: number = hello.window ?? 1048576;
+    const size = Math.min(opts.chunk ?? hello.chunk ?? 61440, hello.chunk ?? 61440);
+    const id = ++this._id;
+    let settled = false;
+    const done = new Promise<any>((resolve, reject) => {
+      this._pending.set(id, { resolve: (v) => { settled = true; resolve(v); }, reject: (e) => { settled = true; reject(e); }, timer: null, chunks: [] });
+    });
+    done.catch(() => { /* surfaced by the await below, or by the early exit */ });
+    const frame: any = { id, method, params };
+    if (opts.key) frame.key = opts.key;
+    this._ws.send(JSON.stringify(frame));
+    let sent = 0;
+    try {
+      for await (const piece of binaryPieces(data, size)) {
+        while (sent > 0 && sent + piece.length - (this._acks.get(id) ?? 0) > window && !settled) {
+          await new Promise<void>((resolve, reject) => {
+            const t = setTimeout(() => { this._ackWaiters.delete(w); reject(new Error(`upload ${method} stalled`)); }, this.opts.callTimeoutMs ?? 15000);
+            const w = () => { clearTimeout(t); this._ackWaiters.delete(w); resolve(); };
+            this._ackWaiters.add(w);
+          });
+        }
+        if (settled) break; // answered early, normally with an error: stop sending
+        while (this._ws.bufferedAmount > 4 * window && !settled) await new Promise((r) => setTimeout(r, 1));
+        this._ws.send(streamFrame(id, piece, false));
+        sent += piece.length;
+      }
+      if (!settled) this._ws.send(streamFrame(id, new Uint8Array(0), true));
+      return await done;
+    } finally {
+      this._pending.delete(id);
+      this._acks.delete(id);
+    }
+  }
+
+  /** Call a method that streams bytes and iterate them as they arrive; breaking out of the loop cancels the call. */
+  async *download(method: string, params: unknown, opts: { window?: number } = {}): AsyncGenerator<Uint8Array> {
+    const window: number = opts.window ?? this.hello?.binary?.window ?? 1048576;
+    const id = ++this._id;
+    const queue: (Uint8Array | Error | null)[] = [];
+    let wake: (() => void) | null = null;
+    this._downloads.set(id, { push: (x) => { queue.push(x); wake?.(); } });
+    let finished = false;
+    try {
+      this._ws.send(JSON.stringify({ id, method, params, window }));
+      let consumed = 0, acked = 0;
+      for (;;) {
+        while (!queue.length) {
+          await new Promise<void>((resolve, reject) => {
+            const t = setTimeout(() => { wake = null; reject(new Error(`download ${method} timed out`)); }, this.opts.callTimeoutMs ?? 15000);
+            wake = () => { clearTimeout(t); wake = null; resolve(); };
+          });
+        }
+        const item = queue.shift()!;
+        if (item === null) { finished = true; return; }
+        if (item instanceof Error) { finished = true; throw item; }
+        consumed += item.length;
+        yield item;
+        if (window && consumed - acked >= Math.max(window >> 2, 1)) {
+          acked = consumed;
+          this._ws.send(JSON.stringify({ ack: id, n: consumed }));
+        }
+      }
+    } finally {
+      this._downloads.delete(id);
+      if (!finished) { try { this._ws.send(JSON.stringify({ cancel: id })); } catch { /* connection gone */ } }
+    }
   }
 
   _send(method: string, params: unknown, key?: string): Promise<any> {
@@ -282,7 +412,12 @@ export class WsxClient {
   /** `client.api.rooms.create({...})` -- the same calls, grouped by resource. */
   api: Api = new Proxy({}, {
     get: (_t, group: string) => new Proxy({}, {
-      get: (_g, name: string) => (params: unknown = {}) => this._send(`${group}.${name}`, params),
+      get: (_g, name: string) => {
+        const full = `${group}.${name}`, kind = BINARY[full];
+        if (kind === "download") return (params: unknown = {}, opts?: { window?: number }) => this.download(full, params, opts);
+        if (kind === "upload" || kind === "both") return (params: unknown, data: BinarySource, opts?: { chunk?: number; key?: string }) => this.upload(full, params, data, opts);
+        return (params: unknown = {}) => this._send(full, params);
+      },
     }),
   }) as Api;
 }
@@ -322,13 +457,22 @@ def generate_ts(schema: dict[str, Any]) -> str:
         group, _, action = name.partition(".")
         if action:
             groups.setdefault(group, {})[action] = name
+    binary = {n: m["binary"] for n, m in schema["methods"].items() if m.get("binary")}
     out.append("export interface Api {")
     for group, actions in sorted(groups.items()):
         out.append(f"  {_key(group)}: {{")
         for action, full in sorted(actions.items()):
-            out.append(f"    {_key(action)}(params: Methods[{json.dumps(full)}][\"params\"]): Promise<Methods[{json.dumps(full)}][\"result\"]>;")
+            params = f"Methods[{json.dumps(full)}][\"params\"]"
+            kind = binary.get(full)
+            if kind == "download":
+                out.append(f"    {_key(action)}(params: {params}, opts?: {{ window?: number }}): AsyncGenerator<Uint8Array>;")
+            elif kind in ("upload", "both"):
+                out.append(f"    {_key(action)}(params: {params}, data: BinarySource, opts?: {{ chunk?: number; key?: string }}): Promise<Methods[{json.dumps(full)}][\"result\"]>;")
+            else:
+                out.append(f"    {_key(action)}(params: {params}): Promise<Methods[{json.dumps(full)}][\"result\"]>;")
         out.append("  };")
     out.append("}")
+    out.append(f"const BINARY: Record<string, string> = {json.dumps(binary)};")
     out.append(TS_RUNTIME)
     return "\n".join(out)
 

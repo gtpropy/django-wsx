@@ -49,6 +49,10 @@ class Conn:
         self.sink: Any = None  # worker mode: frames go straight to the gateway link, no queue, no pump task
         self.on_close: Any = None
         self.inflight: dict[Any, asyncio.Task[Any]] = {}
+        self.uploads: dict[int, Any] = {}  # call id -> Upload receiving this call's bytes
+        self.downloads: dict[int, Any] = {}  # call id -> Credit (flow control of a download)
+        self.sink_binary: Any = None
+        self.drain: Any = None  # worker mode: awaitable that resolves when the gateway link has room
         self.lanes: dict[str, asyncio.Lock] = {}
 
     def set_user(self, user: Any, auth: Any = None) -> None:
@@ -72,6 +76,26 @@ class Conn:
         except asyncio.QueueFull:
             self.close(1008, "slow_consumer")
             return False
+
+    async def write_binary(self, frame: bytes) -> None:
+        """Send one binary stream frame, waiting while the client (or the gateway link) is behind."""
+        if self.gone or self.closed.is_set():
+            raise ConnectionError("connection closed")
+        if self.sink_binary is not None:
+            self.sink_binary(frame)
+            if self.drain is not None:
+                await self.drain()
+            return
+        put = asyncio.ensure_future(self.queue.put(frame))
+        closed = asyncio.ensure_future(self.closed.wait())
+        try:
+            await asyncio.wait({put, closed}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            closed.cancel()
+            if not put.done():
+                put.cancel()
+        if not put.done() or put.cancelled():
+            raise ConnectionError("connection closed")
 
     def close(self, code: int = 1000, reason: str = "") -> None:
         if not self.closed.is_set():

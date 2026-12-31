@@ -65,6 +65,20 @@ Four worker processes give **2.2x** one worker on this machine (and halve the me
 because the load generator and gateway occupy cores too and half the cores are efficiency cores. This is the
 GIL workaround working as designed; with more physical cores, expect closer to linear.
 
+## Binary streams (`python bench/binary.py 512`)
+
+One connection, Rust gateway + 1 Python worker over the ring, Python client on both ends, 512 MB moved as 48 KiB
+blocks either as raw binary stream frames or as base64 strings in JSON calls (32 in flight). Median of 3 runs:
+
+| Transfer | binary frames | base64 in JSON | speedup |
+|---|---|---|---|
+| upload (client -> handler) | ~1,020 MB/s | ~235 MB/s | 4.0x |
+| download (handler -> client) | ~1,700 MB/s | ~650 MB/s | 2.6x |
+
+The Python `websockets` client is the ceiling on both sides, so absolute numbers understate what the gateway can do;
+the ratio is what base64 plus JSON parsing costs. Loopback only: real links are bandwidth-bound, where the 33%
+base64 overhead is the main difference. Not measured: many concurrent transfers, TLS, disk-bound handlers.
+
 ## What this does *not* show
 
 * Cross-host scaling (not implemented), Redis-backed Channels, database-bound workloads, TLS cost, memory per

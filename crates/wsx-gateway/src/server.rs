@@ -393,6 +393,9 @@ async fn run_conn<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                             if send_timed(&mut ws, f, &cfg).await.is_err() { break None; }
                         }
                     }
+                    Some(Out::Binary(b)) => {
+                        if send_timed(&mut ws, Frame::binary(b), &cfg).await.is_err() { break None; }
+                    }
                 },
                 _ = tick.tick() => {
                     if last_seen.elapsed() > cfg.idle_timeout { break Some((1001, "idle".into())); }
@@ -411,6 +414,12 @@ async fn run_conn<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                                     Flow::Close(c, r) => break Some((c, r.into())),
                                 }
                             }
+                            OpCode::Binary if is_stream_frame(frame.payload()) => {
+                                match on_binary(frame.payload(), &core, &worker, &cfg, authed || !auth_required).await {
+                                    Flow::Continue => {}
+                                    Flow::Close(c, r) => break Some((c, r.into())),
+                                }
+                            }
                             OpCode::Binary if msgpack => {
                                 let b = frame.payload();
                                 if b.len() > cfg.max_frame { break Some((1009, "frame_too_large".into())); }
@@ -422,7 +431,7 @@ async fn run_conn<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                             }
                             OpCode::Text => break Some((1003, "text_not_allowed".into())),
                             OpCode::Binary if !authed => break Some((4400, "binary_not_allowed".into())),
-                            OpCode::Binary => {}
+                            OpCode::Binary => break Some((1003, "bad_binary_frame".into())),
                             OpCode::Close => break None,
                             _ => {} // ping/pong are answered by the library
                         }
@@ -452,6 +461,35 @@ async fn run_conn<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     let _ = tokio::time::timeout(std::time::Duration::from_secs(1), ws.close()).await;
 }
 
+/// A binary stream frame: `0xC1 | flags | u32 id | payload` (0xC1 is never valid MessagePack, so the
+/// marker also works on connections that use the `wsx.msgpack` subprotocol).
+fn is_stream_frame(b: &[u8]) -> bool {
+    b.first() == Some(&0xC1)
+}
+
+async fn on_binary(
+    data: &[u8],
+    core: &Arc<ConnCore>,
+    worker: &Arc<Worker>,
+    cfg: &Config,
+    authed: bool,
+) -> Flow {
+    if data.len() > cfg.max_frame {
+        return Flow::Close(1009, "frame_too_large");
+    }
+    if data.len() < 6 || data[1] & !1 != 0 {
+        return Flow::Close(1003, "bad_binary_frame");
+    }
+    if !authed {
+        return Flow::Close(4400, "binary_not_allowed");
+    }
+    let rec = Outgoing::new(kind::BIN_IN, core.id, Bytes::copy_from_slice(data));
+    if worker.tx.send(rec).await.is_err() {
+        return Flow::Close(1012, "worker_gone");
+    }
+    Flow::Continue
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn on_text(
     data: &[u8],
@@ -468,7 +506,7 @@ async fn on_text(
         return Flow::Close(1009, "frame_too_large");
     }
     let pk = peek_with(data, &spec.keys);
-    if let Some((rate, b)) = bucket {
+    if let Some((rate, b)) = bucket.as_mut().filter(|_| pk != Peek::Ack) {
         let charge = match &pk {
             Peek::Batch(n) => *n as f64,
             _ => 1.0,

@@ -150,7 +150,7 @@ async def test_msgpack_connections_reject_text_and_garbage(serve):
             assert e.value.rcvd.code == 1003
         async with connect(srv.url, subprotocols=["wsx.msgpack"]) as ws:
             await ws.recv()
-            await ws.send(b"\xc1\xc1\xc1")  # 0xc1 is never valid MessagePack
+            await ws.send(b"\x92\x01")  # a truncated array. (0xc1, never valid MessagePack, marks binary stream frames)
             with pytest.raises(ConnectionClosed) as e:
                 await asyncio.wait_for(ws.recv(), 3)
             assert e.value.rcvd.code == 1007

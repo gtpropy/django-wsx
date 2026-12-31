@@ -10,7 +10,7 @@ if TYPE_CHECKING:
 class Request:
     """One call from a client. ``data`` is the decoded ``params`` object."""
 
-    __slots__ = ("app", "conn", "id", "method", "data", "key", "trace")
+    __slots__ = ("app", "conn", "id", "method", "data", "key", "trace", "upload")
 
     def __init__(
         self,
@@ -29,6 +29,7 @@ class Request:
         self.id = id
         self.key = key
         self.trace = trace
+        self.upload: Any = None  # the Upload receiving this call's bytes, if the method takes one
 
     @property
     def user(self) -> Any:

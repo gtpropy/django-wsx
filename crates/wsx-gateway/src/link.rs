@@ -527,7 +527,12 @@ async fn dispatch(rec: Record, reg: &Arc<Registry>, worker: &Arc<Worker>) {
                 reg.unlisten(worker.id, topic);
             }
         }
-        kind::SEND | kind::CLOSE | kind::SUBSCRIBE | kind::UNSUBSCRIBE | kind::AUTHED => {
+        kind::SEND
+        | kind::BIN_OUT
+        | kind::CLOSE
+        | kind::SUBSCRIBE
+        | kind::UNSUBSCRIBE
+        | kind::AUTHED => {
             let Some(core) = reg.conn(rec.conn) else {
                 return;
             };
@@ -536,6 +541,7 @@ async fn dispatch(rec: Record, reg: &Arc<Registry>, worker: &Arc<Worker>) {
             }
             match rec.kind {
                 kind::SEND => core.push(Out::Frame(rec.payload)),
+                kind::BIN_OUT => core.push(Out::Binary(rec.payload)),
                 kind::AUTHED => core.push(Out::Authed),
                 kind::CLOSE => {
                     #[derive(serde::Deserialize)]

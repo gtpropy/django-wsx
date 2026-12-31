@@ -7,8 +7,9 @@ Two layers. Both gateways (pure-Python reference, Rust) and every client must fo
 
 ## 1. Client wire protocol
 
-All frames are UTF-8 JSON. Unknown fields are ignored (additive evolution). Binary WebSocket frames are
-rejected before authentication and reserved for later use afterwards.
+All control frames are UTF-8 JSON. Unknown fields are ignored (additive evolution). Binary WebSocket frames are
+rejected before authentication; afterwards they carry [binary streams](#binary-streams) (or, on a
+`wsx.msgpack` connection, MessagePack messages).
 
 ### Client -> server
 
@@ -58,8 +59,9 @@ Tokens are sent in `sys.auth`, never in the URL.
 
 ### Close codes
 
-1000 normal, 1008 slow consumer, 1009 frame too large, 4400 binary before auth, 4401 auth failed/timeout,
-4403 origin not allowed, 4404 unknown route.
+1000 normal, 1003 malformed binary frame / text on a binary connection, 1008 slow consumer, 1009 frame too large,
+4400 binary before auth, 4401 auth failed/timeout, 4403 origin not allowed. An upgrade on a URL other than the
+configured `--path` is refused with HTTP 404 (before any WebSocket exists).
 
 ### Ordering, limits, idempotency
 
@@ -115,6 +117,47 @@ MessagePack (map keys must be strings). The gateway transcodes at the edge, so w
 ever see JSON; a JSON client and a MessagePack client can share a topic. Text frames on such a connection close it
 with `1003`, undecodable frames with `1007`. `wsx.json` is accepted and is the default.
 
+### Binary streams
+
+Raw bytes in both directions without base64 or JSON: file uploads, downloads, audio, images. A **stream frame** is
+one WebSocket *binary* message:
+
+```
+0xC1 | flags (u8) | call id (u32, big endian) | payload
+```
+
+`0xC1` is never valid MessagePack, so the same frames work on `wsx.msgpack` connections. `flags` bit 0 (`FIN`) ends an
+upload; other bits must be 0 (a malformed frame closes the connection with 1003). The id is the id of the call the
+bytes belong to, so only integer call ids (0..4294967295) can carry streams. A frame is at most `max_frame` bytes.
+`sys.hello` advertises `binary: {window, chunk}`.
+
+**Upload** (client -> handler that takes an `Upload` parameter):
+
+```
+-> {"id": 7, "method": "files.put", "params": {"name": "a.png"}}
+-> <stream frame id 7, 60 KiB>  ...  <stream frame id 7, FIN>
+<- {"ack": 7, "n": 262144}                     (the handler has consumed this many bytes so far)
+<- {"id": 7, "result": {...}}                  (or {"id": 7, "error": ...}, e.g. payload_too_large)
+```
+
+**Download** (handler is an async generator yielding `bytes`, or returns `Binary(data)`):
+
+```
+-> {"id": 8, "method": "files.get", "params": {...}, "window": 1048576}
+<- <stream frame id 8>  ...  <stream frame id 8>
+-> {"ack": 8, "n": 262144}                     (the client has consumed this many bytes so far)
+<- {"id": 8, "done": true}                     (or {"id": 8, "error": ...})
+```
+
+JSON `chunk`s and binary frames can be mixed in one stream; `{"cancel": 8}` stops a download.
+
+**Flow control** is by cumulative acknowledgements in both directions, so a fast sender cannot swamp a slow
+receiver. An uploader may have at most `window` unacknowledged bytes in flight (the server fails the call with
+`payload_too_large` if the sender ignores that by more than 2x); a download call that includes `"window": N`
+makes the server wait for the client's acks before sending more than N unacknowledged bytes (it fails with
+`stream_stalled` after `binary_stall` seconds without one). A download without `window` is pushed at link speed and
+relies on the gateway closing slow consumers (1008). `ack` frames are exempt from the call-rate limit.
+
 ### Compression
 
 When the gateway runs with `--compress` and the client offers `permessage-deflate`, frames are deflated per message
@@ -140,6 +183,7 @@ Unix socket they are packed back to back.
 | 0x02 | FRAME | the client's text frame, verbatim UTF-8 |
 | 0x03 | CLOSE | JSON `{code}`: the client went away |
 | 0x04 | COUNT_RES | `u64 req_id, u32 count` |
+| 0x07 | BIN_IN | a binary stream frame from the client, verbatim (including the 6-byte header) |
 | 0x0F | PONG | empty |
 
 ### Worker -> gateway
@@ -147,6 +191,7 @@ Unix socket they are packed back to back.
 | kind | name | payload |
 |---|---|---|
 | 0x10 | SEND | frame bytes to deliver to `conn_id` |
+| 0x17 | BIN_OUT | a binary stream frame to deliver to `conn_id` as one binary WebSocket message, verbatim |
 | 0x11 | CLOSE | JSON `{code, reason}`: close `conn_id` |
 | 0x12 | SUBSCRIBE | topic (UTF-8). With `conn_id = 0` the *worker* listens to the topic (it receives `EVENT` records) |
 | 0x13 | UNSUBSCRIBE | topic |

@@ -4,6 +4,7 @@ Client -> server
     {"id": 7, "method": "messages.create", "params": {...}, "key": "idem", "trace": "t"}
     {"method": "messages.typing", "params": {...}}          (no id: notification)
     {"cancel": 7}
+    {"ack": 7, "n": 65536}                                    (binary stream flow control, see binary.py)
     [ {...}, {...} ]                                          (batch)
 
 Server -> client
@@ -65,11 +66,20 @@ class Call:
     params: dict[str, Any]
     key: str | None = None
     trace: str | None = None
+    window: int | None = None  # a download call states how many unacknowledged bytes it will buffer
 
 
 @dataclass(slots=True)
 class Cancel:
     id: int | str
+
+
+@dataclass(slots=True)
+class Ack:
+    """Flow control for a binary stream: ``n`` bytes consumed so far (cumulative)."""
+
+    id: int
+    n: int
 
 
 def _enc_hook(obj: Any) -> Any:
@@ -120,13 +130,18 @@ class Keys:
     trace: str = "trace"
 
 
-def _one(obj: Any, k: Keys) -> Call | Cancel:
+def _one(obj: Any, k: Keys) -> Call | Cancel | Ack:
     if not isinstance(obj, dict):
         raise InvalidRequest("frame must be an object")
     if k.cancel in obj:
         if not _valid_id(obj[k.cancel]):
             raise InvalidRequest("bad cancel id")
         return Cancel(obj[k.cancel])
+    if "ack" in obj:
+        aid, n = obj["ack"], obj.get("n")
+        if isinstance(aid, bool) or not isinstance(aid, int) or isinstance(n, bool) or not isinstance(n, int) or n < 0:
+            raise InvalidRequest("bad ack")
+        return Ack(aid, n)
     method = obj.get(k.method)
     if not isinstance(method, str) or not method or len(method) > 128:
         raise InvalidRequest("missing or invalid method")
@@ -144,10 +159,13 @@ def _one(obj: Any, k: Keys) -> Call | Cancel:
     trace = obj.get(k.trace)
     if trace is not None and (not isinstance(trace, str) or len(trace) > 128):
         raise InvalidRequest("invalid trace")
-    return Call(cid, method, params, key, trace)
+    window = obj.get("window")
+    if window is not None and (isinstance(window, bool) or not isinstance(window, int) or window < 0):
+        raise InvalidRequest("invalid window")
+    return Call(cid, method, params, key, trace, window)
 
 
-def parse_with(data: bytes | str, keys: Keys) -> list[Call | Cancel]:
+def parse_with(data: bytes | str, keys: Keys) -> list[Call | Cancel | Ack]:
     """Parse one frame (single call or batch) using ``keys``. Raises ``ParseError``/``InvalidRequest``."""
     try:
         obj = decode(data)
@@ -180,7 +198,7 @@ class Protocol:
     error_template: str | None = None
     event_template: str | None = None
 
-    def parse(self, data: bytes | str) -> list[Call | Cancel]:
+    def parse(self, data: bytes | str) -> list[Call | Cancel | Ack]:
         return parse_with(data, self.keys)
 
     def result(self, cid: Any, result: Any, meta: dict[str, Any] | None = None) -> bytes:
@@ -203,6 +221,10 @@ class Protocol:
 
     def event(self, topic: str, event: str, seq: int, data: Any) -> bytes:
         return encode({"event": event, "topic": topic, "seq": seq, "data": data})
+
+    def ack(self, cid: Any, n: int) -> bytes:
+        """The handler consumed ``n`` bytes of the client's upload: it may send that much more."""
+        return encode({"ack": cid, "n": n})
 
     def gateway_spec(self) -> dict[str, Any] | None:
         """What the gateway needs to speak this protocol; ``None`` means the built-in JSON-RPC shape."""
