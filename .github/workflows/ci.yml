@@ -34,7 +34,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - uses: astral-sh/setup-uv@v5
       - run: uv venv --python ${{ matrix.python }} .venv-dev
-      - run: uv pip install --python .venv-dev/bin/python maturin pytest pytest-asyncio hypothesis uvicorn websockets "django>=5" msgspec ruff
+      - run: uv pip install --python .venv-dev/bin/python maturin pytest pytest-asyncio hypothesis uvicorn websockets "django>=5" djangorestframework "sqlalchemy[asyncio]>=2" aiosqlite msgspec ruff
       - run: .venv-dev/bin/maturin develop --release
         env: { VIRTUAL_ENV: "${{ github.workspace }}/.venv-dev" }
       - run: cargo build -p wsx-gateway   # tests look for target/debug/wsx-gateway
